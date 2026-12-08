@@ -1,5 +1,5 @@
 //! yt-dlp, ffmpeg/ffprobe, Deno and gallery-dl, downloaded into Lupo's folder on first run so the app
-//! works on a fresh macOS, Windows or Linux machine (gallery-dl through pip where it has no build). yt-dlp is replaced on start when a newer
+//! works on a fresh macOS, Windows or Linux machine (gallery-dl through pip on Intel Macs and Linux). yt-dlp is replaced on start when a newer
 //! release is out, because YouTube changes often break older versions (HTTP 403).
 //!
 //! Each tool is unpacked into its own folder. yt-dlp uses its unpacked ("onedir") build:
@@ -186,7 +186,6 @@ fn sources() -> Vec<(&'static str, Vec<String>, Vec<String>)> {
     ];
     let gallery = match (OS, ARM) {
         ("macos", true) => Some("gallery-dl_macos"),
-        ("linux", false) => Some("gallery-dl_linux"),
         ("win", _) => Some("gallery-dl_windows.exe"),
         _ => None,
     };
@@ -270,9 +269,10 @@ fn ensure_in(dir: &Path, update: bool, r: &Report, system: &dyn Fn(&str) -> Opti
     out
 }
 
-/// gdl-org/builds has no gallery-dl for Intel Macs or ARM Linux.
+/// gdl-org/builds has no gallery-dl for Intel Macs or ARM Linux, and its Linux x64 build links
+/// against a newer glibc than Ubuntu 22.04 / Debian 12 have, so it won't start there.
 fn needs_pip_gallery() -> bool {
-    matches!((OS, ARM), ("macos", false) | ("linux", true))
+    matches!((OS, ARM), ("macos", false) | ("linux", _))
 }
 
 /// A Python that has pip. macOS's /usr/bin/python3 is only a stub until the command line tools
@@ -786,7 +786,7 @@ printf 'def main():\n    print("from pkgs")\n    return 0\n' > "$2/gallery_dl/__
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// The real pip install, as Intel Macs and ARM Linux get it.
+    /// The real pip install, as Intel Macs and Linux get it.
     #[test]
     #[ignore = "downloads gallery-dl from PyPI"]
     fn pip_installs_the_real_gallery_downloader() {
@@ -829,7 +829,8 @@ printf 'def main():\n    print("from pkgs")\n    return 0\n' > "$2/gallery_dl/__
         let sources = sources();
         let mut expected: Vec<_> = sources.iter().map(|(tool, _, _)| *tool).collect();
         expected.sort_by_key(|tool| *tool == "ffmpeg");
-        if needs_pip_gallery() && pip_python(&|_| None).is_some() {
+        let pip_gallery = needs_pip_gallery() && pip_python(&|_| None).is_some();
+        if pip_gallery {
             expected.push("gallery-dl");
         }
         assert_eq!(out, Outcome { installed: expected.clone(), ..Default::default() });
@@ -838,12 +839,16 @@ printf 'def main():\n    print("from pkgs")\n    return 0\n' > "$2/gallery_dl/__
         left.sort();
         expected.sort_unstable();
         assert_eq!(left, expected);
-        for (tool, files, _) in sources {
+        let mut checks: Vec<_> = sources.into_iter().map(|(tool, files, _)| (tool, files)).collect();
+        if pip_gallery {
+            checks.push(("gallery-dl", vec![format!("gallery-dl{EXE}")]));
+        }
+        for (tool, files) in checks {
             for file in files {
                 let path = find(&dir.join(tool), &file).unwrap();
                 let flag = if tool == "ffmpeg" { "-version" } else { "--version" };
                 let out = command(&path).arg(flag).output().unwrap();
-                assert!(out.status.success(), "{} {flag}", path.display());
+                assert!(out.status.success(), "{} {flag}: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim());
                 println!("{}", String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or_default());
             }
         }
