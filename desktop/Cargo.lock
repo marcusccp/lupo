@@ -3868,7 +3868,7 @@ dependencies = [
 
 [[package]]
 name = "lupo-desktop"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "embed-resource",
  "flate2",

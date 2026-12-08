@@ -1,3 +1,7 @@
+## 0.1.8
+
+[\~] New Lupo icon on Mac, Windows and Linux
+
 ## 0.1.7
 
 [\~] Windows shows the Lupo icon on the program, the taskbar and the Start menu, instead of a blank one
