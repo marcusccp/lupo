@@ -16,7 +16,7 @@ trap 'rm -rf "$work"' EXIT
 root=$work/root
 install -Dm755 "$bin" "$root/usr/bin/lupo"
 install -Dm644 "$here/lupo.desktop" "$root/usr/share/applications/lupo.desktop"
-install -Dm644 "$here/icon-256.png" "$root/usr/share/icons/hicolor/256x256/apps/lupo.png"
+mkdir -p "$root/usr/share/icons" && cp -R "$here/hicolor" "$root/usr/share/icons/"
 
 # tar.gz
 mkdir "$work/tar"
@@ -61,7 +61,7 @@ cp -a $root/. %{buildroot}/
 %files
 /usr/bin/lupo
 /usr/share/applications/lupo.desktop
-/usr/share/icons/hicolor/256x256/apps/lupo.png
+/usr/share/icons/hicolor/*/apps/lupo.*
 SPEC
 rpmbuild -bb --quiet --target "$rpm" --define "_topdir $work/rpm" "$work/lupo.spec"
 cp "$work"/rpm/RPMS/*/*.rpm "$out/lupo-linux-$arch.rpm"
