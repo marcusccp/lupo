@@ -223,7 +223,96 @@ const TEXT: &[[&str; 7]] = &[
     ["update lupo and its dependencies on start", "actualizar lupo y sus dependencias al iniciar", "cập nhật lupo và thành phần khi mở", "起動時に lupo と必要なファイルを更新する", "Lupo und Abhängigkeiten beim Start aktualisieren", "启动时更新 lupo 和组件", "обновлять lupo и компоненты при запуске"],
     ["reset to default", "restablecer", "khôi phục mặc định", "初期設定に戻す", "Zurücksetzen", "恢复默认", "сбросить"],
     ["changes save automatically", "los cambios se guardan solos", "thay đổi được tự động lưu", "変更は自動保存されます", "Änderungen werden automatisch gespeichert", "更改自动保存", "изменения сохраняются сами"],
+    // existing files, galleries and the speed graph
+    ["when file exists", "si el archivo ya existe", "khi tệp đã tồn tại", "同名ファイルがある場合", "Wenn die Datei existiert", "文件已存在时", "если файл уже есть"],
+    ["what happens when the folder already has a file with the same name.", "qué pasa cuando la carpeta ya tiene un archivo con el mismo nombre.", "xử lý khi thư mục đã có tệp trùng tên.", "フォルダに同じ名前のファイルがあるときの動作です。", "Was passiert, wenn der Ordner schon eine Datei mit diesem Namen hat.", "文件夹中已有同名文件时的处理方式。", "что делать, если в папке уже есть файл с таким именем."],
+    ["replace", "reemplazar", "ghi đè", "上書き", "Ersetzen", "覆盖", "заменить"],
+    ["keep both", "conservar ambos", "giữ cả hai", "両方残す", "Beide behalten", "两个都保留", "сохранить оба"],
+    ["max gallery items", "máximo de fotos por galería", "số ảnh tối đa mỗi bộ", "ギャラリーの最大枚数", "Max. Bilder pro Galerie", "图集最多张数", "лимит фото в галерее"],
+    ["the most pictures lupo reads from one gallery link.", "el máximo de fotos que lupo lee de un enlace de galería.", "số ảnh nhiều nhất lupo đọc từ một liên kết bộ ảnh.", "lupo が1つのギャラリーリンクから読み込む写真の上限です。", "So viele Fotos liest Lupo höchstens aus einem Galerie-Link.", "lupo 从一个图集链接中最多读取的图片数。", "сколько фото lupo берёт из одной ссылки на галерею, не больше."],
+    ["show the speed graph while downloading", "mostrar el gráfico de velocidad al descargar", "hiện biểu đồ tốc độ khi đang tải", "ダウンロード中に速度グラフを表示", "Tempokurve beim Laden zeigen", "下载时显示速度曲线", "показывать график скорости при загрузке"],
+    // pictures, files and duplicates
+    ["image", "imagen", "hình ảnh", "画像", "Bild", "图片", "картинка"],
+    ["file", "archivo", "tệp", "ファイル", "Datei", "文件", "файл"],
+    ["images", "imágenes", "hình ảnh", "画像", "Bilder", "图片", "картинки"],
+    ["paste an image or gallery link to save its pictures", "pega el enlace de una imagen o galería para guardar sus fotos", "dán liên kết ảnh hoặc bộ ảnh để lưu hình", "画像やギャラリーのリンクを貼り付けると、写真を保存します", "Bild- oder Galerie-Link einfügen, um die Fotos zu speichern", "粘贴图片或图集链接即可保存其中的图片", "вставьте ссылку на картинку или галерею, чтобы сохранить фото"],
+    ["download image", "descargar imagen", "tải ảnh", "画像をダウンロード", "Bild herunterladen", "下载图片", "скачать картинку"],
+    ["download file", "descargar archivo", "tải tệp", "ファイルをダウンロード", "Datei herunterladen", "下载文件", "скачать файл"],
+    ["download gallery: {} of {}", "descargar galería: {} de {}", "tải bộ ảnh: {}/{}", "ギャラリーをダウンロード：{}/{}", "Galerie laden: {} von {}", "下载图集：{}/{}", "скачать галерею: {} из {}"],
+    ["{} images", "{} imágenes", "{} ảnh", "{}枚の画像", "{} Bilder", "{} 张图片", "картинок: {}"],
+    ["already downloaded", "ya descargado", "đã tải trước đó", "ダウンロード済み", "Bereits heruntergeladen", "已下载过", "уже скачано"],
+    ["duplicates", "duplicados", "trùng lặp", "重複", "Duplikate", "重复文件", "дубликаты"],
+    ["skipping remembers each link you download. saving space keeps one copy on disk of identical files, so editing one changes them all.", "al omitir, se recuerda cada enlace descargado. para ahorrar espacio, los archivos idénticos comparten una copia en disco: editar uno cambia todos.", "bỏ qua sẽ ghi nhớ mỗi liên kết đã tải. tiết kiệm dung lượng giữ một bản trên đĩa cho các tệp giống nhau, nên sửa một tệp là sửa tất cả.", "スキップはダウンロードしたリンクを記録します。容量の節約では同じ内容のファイルが1つのコピーを共有するため、1つを編集するとすべて変わります。", "Beim Überspringen wird jeder geladene Link gemerkt. Platz sparen hält identische Dateien nur einmal auf der Platte: eine zu ändern ändert alle.", "跳过功能会记住下载过的每个链接。节省空间功能让内容相同的文件在磁盘上只存一份，因此修改一个会同时改变全部。", "пропуск запоминает каждую скачанную ссылку. экономия места хранит одинаковые файлы одной копией: изменив один, вы измените все."],
+    ["skip links already downloaded", "omitir enlaces ya descargados", "bỏ qua liên kết đã tải", "ダウンロード済みのリンクをスキップ", "Bereits geladene Links überspringen", "跳过已下载的链接", "пропускать уже скачанные ссылки"],
+    ["save space on identical files", "ahorrar espacio con archivos idénticos", "tiết kiệm dung lượng cho tệp trùng", "同じファイルの容量を節約", "Platz bei identischen Dateien sparen", "相同文件节省空间", "экономить место на одинаковых файлах"],
+    ["connectors", "conectores", "trình kết nối", "コネクタ", "Connectors", "连接器", "коннекторы"],
+    ["refresh", "actualizar", "làm mới", "再読み込み", "Neu laden", "刷新", "обновить"],
+    ["add a .json file here to teach lupo another site. only add files you trust.", "añade aquí un archivo .json para enseñar a lupo otro sitio. añade solo archivos de confianza.", "thêm tệp .json vào đây để lupo hỗ trợ thêm trang. chỉ thêm tệp bạn tin cậy.", "ここに .json ファイルを追加すると、lupo が別のサイトに対応します。信頼できるファイルだけを追加してください。", "Lege hier eine .json-Datei ab, damit Lupo eine weitere Seite lernt. Nur vertrauenswürdige Dateien hinzufügen.", "在此添加 .json 文件可让 lupo 支持其他网站。只添加你信任的文件。", "добавьте сюда файл .json, чтобы lupo научился новому сайту. добавляйте только файлы, которым доверяете."],
+    ["open folder", "abrir carpeta", "mở thư mục", "フォルダを開く", "Ordner öffnen", "打开文件夹", "открыть папку"],
+    ["couldn't open the folder", "no se pudo abrir la carpeta", "không mở được thư mục", "フォルダを開けませんでした", "Ordner konnte nicht geöffnet werden", "无法打开文件夹", "не удалось открыть папку"],
+    // errors from lupo's own engines
+    ["link returned a web page instead of a file", "el enlace devolvió una página web en vez de un archivo", "liên kết trả về trang web thay vì tệp", "リンク先はファイルではなく Web ページでした", "Der Link liefert eine Webseite statt einer Datei", "链接返回的是网页而不是文件", "по ссылке открылась веб-страница, а не файл"],
+    ["no photos found", "no se encontraron fotos", "không tìm thấy ảnh nào", "写真が見つかりません", "Keine Fotos gefunden", "未找到图片", "фото не найдены"],
+    ["the site refused the download", "el sitio rechazó la descarga", "trang web đã từ chối tải xuống", "サイトがダウンロードを拒否しました", "Die Seite hat den Download abgelehnt", "网站拒绝了下载", "сайт отклонил загрузку"],
+    ["couldn't reach the site. check your internet connection", "no se pudo acceder al sitio. revisa tu conexión a internet", "không kết nối được trang web. kiểm tra kết nối mạng", "サイトに接続できません。インターネット接続を確認してください", "Seite nicht erreichbar. Prüfe deine Internetverbindung", "无法连接网站。请检查网络连接", "сайт недоступен. проверьте подключение к интернету"],
+    ["this stream can't be downloaded", "esta transmisión no se puede descargar", "không tải được luồng này", "このストリームはダウンロードできません", "Dieser Stream kann nicht geladen werden", "无法下载此视频流", "этот поток скачать нельзя"],
+    // browser sign-in
+    ["this link needs a sign-in", "este enlace requiere iniciar sesión", "liên kết này cần đăng nhập", "このリンクはログインが必要です", "Für diesen Link ist eine Anmeldung nötig", "此链接需要登录", "для этой ссылки нужен вход"],
+    ["sign in in browser", "iniciar sesión en el navegador", "đăng nhập bằng trình duyệt", "ブラウザでログイン", "Im Browser anmelden", "在浏览器中登录", "войти через браузер"],
+    ["waiting for browser sign-in…", "esperando el inicio de sesión en el navegador…", "đang chờ đăng nhập trên trình duyệt…", "ブラウザでのログインを待っています…", "Warten auf die Anmeldung im Browser…", "正在等待浏览器登录…", "ждём входа в браузере…"],
+    ["play the video in that window, or close it once you're signed in.", "reproduce el video en esa ventana, o ciérrala cuando hayas iniciado sesión.", "phát video trong cửa sổ đó, hoặc đóng lại sau khi đã đăng nhập.", "そのウィンドウで動画を再生するか、ログインしたら閉じてください。", "Spiele das Video in dem Fenster ab oder schließe es nach der Anmeldung.", "在该窗口中播放视频，或登录后关闭窗口。", "включите видео в этом окне или закройте его после входа."],
+    ["close the browser window once you're signed in.", "cierra la ventana del navegador cuando hayas iniciado sesión.", "đăng nhập xong thì đóng cửa sổ trình duyệt.", "ログインしたらブラウザのウィンドウを閉じてください。", "Schließe das Browserfenster nach der Anmeldung.", "登录后请关闭浏览器窗口。", "после входа закройте окно браузера."],
+    ["sign in", "iniciar sesión", "đăng nhập", "ログイン", "Anmelden", "登录", "войти"],
+    ["sign out", "cerrar sesión", "đăng xuất", "ログアウト", "Abmelden", "退出登录", "выйти"],
+    ["signed in", "sesión iniciada", "đã đăng nhập", "ログイン済み", "Angemeldet", "已登录", "вход выполнен"],
+    ["no sign-in was saved", "no se guardó ninguna sesión", "chưa lưu được đăng nhập nào", "ログイン情報は保存されませんでした", "Keine Anmeldung gespeichert", "未保存任何登录信息", "вход не сохранён"],
+    ["couldn't sign in", "no se pudo iniciar sesión", "không đăng nhập được", "ログインできませんでした", "Anmeldung fehlgeschlagen", "无法登录", "не удалось войти"],
+    ["couldn't sign out", "no se pudo cerrar sesión", "không đăng xuất được", "ログアウトできませんでした", "Abmeldung fehlgeschlagen", "无法退出登录", "не удалось выйти"],
+    // background image
+    ["background image", "imagen de fondo", "ảnh nền", "背景画像", "Hintergrundbild", "背景图片", "фоновая картинка"],
+    ["shown behind the app. pick how much of it shows through.", "se muestra detrás de la app. elige cuánto se ve.", "hiển thị phía sau ứng dụng. chọn mức độ ảnh hiện rõ.", "アプリの背後に表示します。見え方の強さを選べます。", "Wird hinter der App gezeigt. Wähle, wie stark es durchscheint.", "显示在应用后面。可选择图片的清晰程度。", "показывается за приложением. выберите, насколько она видна."],
+    ["choose", "elegir", "chọn", "選択", "Wählen", "选择", "выбрать"],
+    ["choose background", "elegir fondo", "chọn ảnh nền", "背景を選択", "Hintergrund wählen", "选择背景", "выбрать фон"],
+    ["remove image", "quitar imagen", "bỏ ảnh", "画像を外す", "Bild entfernen", "移除图片", "убрать картинку"],
+    ["that file isn't a supported picture", "ese archivo no es una imagen compatible", "tệp đó không phải ảnh được hỗ trợ", "このファイルは対応している画像ではありません", "Diese Datei ist kein unterstütztes Bild", "该文件不是支持的图片格式", "этот файл не является поддерживаемой картинкой"],
+    ["subtle", "tenue", "mờ nhạt", "ごく薄く", "Dezent", "淡", "едва видно"],
+    ["medium", "medio", "vừa", "ふつう", "Mittel", "中", "средне"],
+    ["strong", "marcado", "rõ", "濃いめ", "Kräftig", "较清晰", "заметно"],
+    ["clear", "nítido", "rõ nhất", "くっきり", "Klar", "最清晰", "ярко"],
+    // theme names
+    ["catppuccin mocha", "catppuccin mocha", "catppuccin mocha", "catppuccin mocha", "Catppuccin Mocha", "catppuccin mocha", "catppuccin mocha"],
+    ["nord", "nord", "nord", "nord", "Nord", "nord", "nord"],
+    ["gruvbox dark", "gruvbox oscuro", "gruvbox tối", "gruvbox ダーク", "Gruvbox Dunkel", "gruvbox 深色", "gruvbox тёмная"],
+    ["tokyo night", "tokyo night", "tokyo night", "tokyo night", "Tokyo Night", "tokyo night", "tokyo night"],
+    ["dracula", "dracula", "dracula", "dracula", "Dracula", "dracula", "dracula"],
+    ["catppuccin latte", "catppuccin latte", "catppuccin latte", "catppuccin latte", "Catppuccin Latte", "catppuccin latte", "catppuccin latte"],
+    ["gruvbox light", "gruvbox claro", "gruvbox sáng", "gruvbox ライト", "Gruvbox Hell", "gruvbox 浅色", "gruvbox светлая"],
+    ["solarized light", "solarized claro", "solarized sáng", "solarized ライト", "Solarized Hell", "solarized 浅色", "solarized светлая"],
+    // what's new
+    ["what's new?", "¿qué hay de nuevo?", "có gì mới?", "新機能", "Was ist neu?", "更新内容", "что нового?"],
+    ["version {}", "versión {}", "phiên bản {}", "バージョン {}", "Version {}", "版本 {}", "версия {}"],
+    ["older versions", "versiones anteriores", "các phiên bản cũ", "過去のバージョン", "Ältere Versionen", "历史版本", "прошлые версии"],
+    ["close", "cerrar", "đóng", "閉じる", "Schließen", "关闭", "закрыть"],
+    // first-run tour
+    ["skip", "omitir", "bỏ qua", "スキップ", "Überspringen", "跳过", "пропустить"],
+    ["back", "atrás", "quay lại", "戻る", "Zurück", "上一步", "назад"],
+    ["next", "siguiente", "tiếp", "次へ", "Weiter", "下一步", "далее"],
+    ["done", "listo", "xong", "完了", "Fertig", "完成", "готово"],
+    ["paste a link", "pega un enlace", "dán liên kết", "リンクを貼り付ける", "Link einfügen", "粘贴链接", "вставьте ссылку"],
+    ["copy a video, audio, image, gallery, playlist or file link, then press paste link (cmd+v or ctrl+v).", "copia un enlace de video, audio, imagen, galería, lista o archivo y pulsa pegar enlace (cmd+v o ctrl+v).", "sao chép liên kết video, âm thanh, ảnh, bộ ảnh, danh sách phát hoặc tệp, rồi nhấn dán liên kết (cmd+v hoặc ctrl+v).", "動画・音声・画像・ギャラリー・再生リスト・ファイルのリンクをコピーして「リンクを貼り付け」を押します（cmd+v または ctrl+v）。", "Kopiere einen Link zu Video, Audio, Bild, Galerie, Playlist oder Datei und drücke „Link einfügen“ (cmd+v oder ctrl+v).", "复制视频、音频、图片、图集、播放列表或文件的链接，然后点“粘贴链接”（cmd+v 或 ctrl+v）。", "скопируйте ссылку на видео, аудио, картинку, галерею, плейлист или файл и нажмите «вставить ссылку» (cmd+v или ctrl+v)."],
+    ["smart mode", "modo inteligente", "chế độ thông minh", "スマートモード", "Smart-Modus", "智能模式", "умный режим"],
+    ["on: paste link downloads right away with the toolbar choices. off: you pick quality, format or pictures first.", "activado: pegar enlace descarga al instante con las opciones de la barra. desactivado: antes eliges calidad, formato o fotos.", "bật: dán liên kết là tải ngay theo lựa chọn trên thanh công cụ. tắt: bạn chọn chất lượng, định dạng hoặc ảnh trước.", "オン：ツールバーの設定ですぐにダウンロードします。オフ：先に画質・形式・写真を選びます。", "An: „Link einfügen“ lädt sofort mit der Auswahl in der Leiste. Aus: Du wählst vorher Qualität, Format oder Fotos.", "开启：按工具栏的选择直接下载。关闭：先选择画质、格式或图片。", "включён: загрузка начинается сразу с выбором на панели. выключен: сначала выбираете качество, формат или фото."],
+    ["pickers and folder", "selectores y carpeta", "lựa chọn và thư mục", "選択メニューと保存先", "Auswahl und Ordner", "选项与文件夹", "параметры и папка"],
+    ["switch between video, audio and image, choose the quality and format, and set where files are saved.", "cambia entre video, audio e imagen, elige calidad y formato y dónde se guardan los archivos.", "chuyển giữa video, âm thanh và hình ảnh, chọn chất lượng, định dạng và nơi lưu tệp.", "動画・音声・画像を切り替え、画質と形式、保存先を選びます。", "Wechsle zwischen Video, Audio und Bild, wähle Qualität, Format und den Speicherort.", "在视频、音频和图片之间切换，选择画质、格式和保存位置。", "переключайте видео, аудио и картинки, выбирайте качество, формат и папку для файлов."],
+    ["your downloads", "tus descargas", "các lượt tải", "ダウンロード一覧", "Deine Downloads", "下载列表", "ваши загрузки"],
+    ["filter by all, video, audio, images or playlists, search and sort. pause, resume or open each file from its row.", "filtra por todo, video, audio, imágenes o listas, busca y ordena. pausa, reanuda o abre cada archivo desde su fila.", "lọc theo tất cả, video, âm thanh, hình ảnh hoặc danh sách phát, tìm kiếm và sắp xếp. tạm dừng, tiếp tục hoặc mở tệp ngay trên dòng.", "すべて・動画・音声・画像・再生リストで絞り込み、検索や並べ替えもできます。各行から一時停止・再開・ファイルを開く操作ができます。", "Filtere nach Alle, Video, Audio, Bildern oder Playlists, suche und sortiere. Pausieren, fortsetzen oder öffnen direkt in der Zeile.", "按全部、视频、音频、图片或播放列表筛选，可搜索和排序。在每一行暂停、继续或打开文件。", "фильтр: все, видео, аудио, картинки или плейлисты, поиск и сортировка. пауза, продолжение и открытие файла прямо в строке."],
+    ["themes, duplicate skipping, sign-in cookies and the connectors folder live here. the version at the bottom shows what's new.", "aquí están los temas, omitir duplicados, las cookies de sesión y la carpeta de conectores. la versión de abajo muestra las novedades.", "giao diện, bỏ qua trùng lặp, cookie đăng nhập và thư mục trình kết nối nằm ở đây. bấm số phiên bản ở dưới để xem có gì mới.", "テーマ、重複スキップ、ログイン Cookie、コネクタのフォルダはここにあります。下部のバージョンから新機能を確認できます。", "Hier findest du Designs, das Überspringen von Duplikaten, Anmelde-Cookies und den Connector-Ordner. Die Version unten zeigt, was neu ist.", "主题、跳过重复、登录 Cookie 和连接器文件夹都在这里。点底部的版本号查看更新内容。", "здесь темы, пропуск дубликатов, cookie для входа и папка коннекторов. номер версии внизу показывает, что нового."],
 ];
+
+#[cfg(test)]
+pub(crate) fn has(english: &str) -> bool {
+    TEXT.iter().any(|row| row[0] == english)
+}
 
 #[cfg(test)]
 mod tests {
@@ -251,6 +340,9 @@ mod tests {
             include_str!("settings.rs"),
             include_str!("tools.rs"),
             include_str!("update.rs"),
+            include_str!("themes.rs"),
+            include_str!("changelog.rs"),
+            include_str!("tour.rs"),
         ];
         let mut found = 0;
         for source in sources {
@@ -282,7 +374,7 @@ mod tests {
     fn choices_and_errors_have_rows() {
         let words = crate::settings::translated_choices().into_iter().chain(crate::translated_choices());
         let errors = ["", "ERROR: Sign in to confirm", "ERROR: Unsupported URL", "ERROR: [x] 1: Private video"].map(crate::download::friendly);
-        for key in words.chain(errors.iter().map(String::as_str)).chain([crate::download::MISSING, crate::download::CONVERT_FAILED, crate::download::SAVE_FAILED, crate::download::NO_SUBTITLES]) {
+        for key in words.chain(errors.iter().map(String::as_str)).chain([crate::download::MISSING, crate::download::CONVERT_FAILED, crate::download::SAVE_FAILED, crate::download::NO_SUBTITLES]).chain(crate::download::NATIVE_ERRORS) {
             assert!(TEXT.iter().any(|row| row[0] == key), "no translation for {key:?}");
         }
     }

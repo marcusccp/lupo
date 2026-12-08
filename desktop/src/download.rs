@@ -1,5 +1,6 @@
-//! Runs the yt-dlp binary, like the web app's backend does.
-//! Every value passed to it comes from the fixed choice tables in settings.rs and main.rs.
+//! Looks links up and downloads them: Lupo's own engines for streams, pictures and plain files,
+//! the yt-dlp binary (like the web app's backend) for everything else.
+//! Every value passed to yt-dlp comes from the fixed choice tables in settings.rs and main.rs.
 
 use std::{
     fs,
@@ -10,6 +11,9 @@ use std::{
     thread,
 };
 
+use sha2::{Digest, Sha256};
+
+use crate::engine::{self, CancelFlag, EngineKind, RequestAuth, browser, connector, cookies, dedup, deliver_file, direct, gallery_dl, hls, image};
 use crate::settings::{Settings, subtitle_code};
 use crate::tools::{command, ffmpeg, ytdlp};
 
@@ -117,6 +121,11 @@ pub fn args(req: &Request, s: &Settings) -> Vec<String> {
     if s.write_thumbnail {
         a.extend(["--write-thumbnail".into(), "--convert-thumbnails".into(), "jpg".into()]);
     }
+    if s.skip_duplicates
+        && let Some(archive) = dedup::archive_path()
+    {
+        a.extend(["--download-archive".into(), archive.to_string_lossy().into_owned()]);
+    }
 
     let final_ext = req.format;
     if req.audio {
@@ -214,6 +223,8 @@ pub enum State {
     Stopped,
     /// Stopped with its partial files kept, so a restart continues them
     Paused,
+    /// "skip duplicates" is on and this link was downloaded before
+    Skipped,
 }
 
 #[derive(Default)]
@@ -230,17 +241,122 @@ pub struct Progress {
     /// Where the finished video goes; an .srt download's file sits next to it
     pub planned: Option<PathBuf>,
     pub live: bool,
+    /// What arrived is a picture, even if the row was added as something else
+    pub photo: bool,
 }
 
 pub type Shared = Arc<Mutex<Progress>>;
-pub type Handle = Arc<Mutex<Option<Child>>>;
+
+/// One running download, whichever engine does it.
+#[derive(Default)]
+pub struct Job {
+    /// The yt-dlp process, while there is one
+    child: Option<Child>,
+    /// Tells the native engines to stop; also keeps a stopped job from starting yt-dlp
+    cancel: CancelFlag,
+    /// The thread doing the work (after `cancel`, the one removing the partial files)
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+pub type Handle = Arc<Mutex<Job>>;
+
+/// Whether something may still be writing into this download's temp folder.
+pub fn has_worker(handle: &Handle) -> bool {
+    handle.lock().unwrap().worker.is_some()
+}
+
+/// What to download and where to.
+#[derive(Clone)]
+pub struct Task {
+    pub engine: EngineKind,
+    pub url: String,
+    pub audio: bool,
+    pub height: Option<u32>,
+    /// Video or audio format
+    pub format: &'static str,
+    pub image_format: &'static str,
+    /// File name for the native engines, when the link alone doesn't give a good one
+    pub title_hint: Option<String>,
+    /// yt-dlp's command line, see `args`
+    pub args: Vec<String>,
+    pub dir: PathBuf,
+    pub temp: PathBuf,
+    /// Sign-in headers and cookies for the native engines, each sent only to its allowed domains
+    pub auth: RequestAuth,
+    /// "replace", "keep both" or "skip" for a file already in `dir`
+    pub overwrite_mode: &'static str,
+}
+
+const AUDIO_EXTS: [&str; 6] = ["mp3", "m4a", "flac", "wav", "ogg", "opus"];
+
+/// The lowercased extension of a link's path or of a file name.
+pub fn extension(link: &str) -> String {
+    // Only a link has a query or fragment; "Song #1.mp3" is a whole name
+    let path = if link.contains("://") { link.split(['?', '#']).next().unwrap_or_default() } else { link };
+    let name = path.rsplit('/').next().unwrap_or_default();
+    name.rsplit_once('.').map_or(String::new(), |(_, ext)| ext.to_ascii_lowercase())
+}
+
+pub fn is_audio_file(link: &str) -> bool {
+    AUDIO_EXTS.contains(&extension(link).as_str())
+}
+
+/// A plain file is saved as it is. Taking the sound out of a video, or making a GIF or subtitle
+/// file from it, still goes through yt-dlp.
+fn adjusted(engine: EngineKind, url: &str, audio: bool, format: &str) -> EngineKind {
+    let converts = if audio { !is_audio_file(url) } else { matches!(format, "gif" | "srt") };
+    if engine == EngineKind::Direct && converts { EngineKind::YtDlp } else { engine }
+}
+
+/// Which engine downloads a pasted link.
+pub fn engine_for(url: &str, prefer_image: bool, audio: bool, format: &str) -> EngineKind {
+    adjusted(engine::classify_url(url, prefer_image), url, audio, format)
+}
 
 pub(crate) const MISSING: &str = "couldn't start the downloader. check your internet connection and restart lupo";
 pub(crate) const CONVERT_FAILED: &str = "couldn't convert the file";
 pub(crate) const SAVE_FAILED: &str = "couldn't save the file in the download folder";
 pub(crate) const NO_SUBTITLES: &str = "this video has no subtitles in that language";
+const WEB_PAGE: &str = "link returned a web page instead of a file";
+const UNTYPED_FILE: &str = "link returned no content type";
+const NO_PHOTOS: &str = "no photos found";
+const REFUSED: &str = "the site refused the download";
+const UNREACHABLE: &str = "couldn't reach the site. check your internet connection";
+const BAD_STREAM: &str = "this stream can't be downloaded";
+const FAILED: &str = "download failed";
+const NEEDS_SIGN_IN: &str = "this link needs a sign-in";
+/// Everything `friendly_native` can say, for the translation test.
+#[cfg(test)]
+pub(crate) const NATIVE_ERRORS: [&str; 9] = [SAVE_FAILED, CONVERT_FAILED, WEB_PAGE, NO_PHOTOS, REFUSED, UNREACHABLE, BAD_STREAM, FAILED, NEEDS_SIGN_IN];
 
-/// Starts yt-dlp on a thread and keeps `shared` up to date. Kill the handle's child to stop it.
+/// The native engines' errors, reworded: only these fixed lines reach the screen.
+pub fn friendly_native(error: &str) -> String {
+    if mentions_internal_program(error) {
+        return FAILED.into();
+    }
+    let has = |parts: &[&str]| parts.iter().any(|part| error.contains(part));
+    if error == SAVE_FAILED || has(&["No space left", "Permission denied"]) {
+        SAVE_FAILED
+    } else if error == CONVERT_FAILED {
+        CONVERT_FAILED
+    } else if has(&["web page"]) {
+        WEB_PAGE
+    } else if has(&["no photos found", "did not contain"]) {
+        NO_PHOTOS
+    } else if has(&["401 Unauthorized", "403 Forbidden", "login required"]) {
+        NEEDS_SIGN_IN
+    } else if has(&["HTTP status", "HTTP request returned", "redirect"]) {
+        REFUSED
+    } else if has(&["error sending request", "error decoding", "request or response body", "timed out", "ended before", "incomplete"]) {
+        UNREACHABLE
+    } else if has(&["HLS"]) {
+        BAD_STREAM
+    } else {
+        FAILED
+    }
+    .into()
+}
+
 /// A playlist title as one folder name: no path separators, no characters Windows rejects, no ".." escape.
 pub fn safe_folder(name: &str) -> String {
     let cleaned: String = name
@@ -252,98 +368,273 @@ pub fn safe_folder(name: &str) -> String {
     if cleaned.is_empty() { "playlist".into() } else { cleaned.into() }
 }
 
-/// yt-dlp writes into the request's temp folder; the finished files then move to `dir`.
-pub fn start(args: Vec<String>, format: &'static str, dir: PathBuf, shared: Shared, keep_awake: bool) -> Handle {
+/// The settings a worker needs after the click that started it.
+#[derive(Clone, Copy)]
+struct Options {
+    speed_limit: Option<u64>,
+    fragments: usize,
+    ip_version: &'static str,
+    cookies_from: &'static str,
+    audio_bitrate: &'static str,
+    keep_awake: bool,
+    skip_duplicates: bool,
+    dedup: bool,
+    gallery_limit: usize,
+}
+
+/// Starts a download on its own thread and keeps `shared` up to date. `previous` is the same
+/// row's last run: it must have let go of the temp folder before this one writes there.
+pub fn start_job(task: Task, s: &Settings, shared: Shared, previous: Option<Handle>) -> Handle {
+    let options = Options {
+        speed_limit: engine::speed_limit_bytes(s.speed_limit),
+        fragments: engine::fragments_count(s.fragments),
+        ip_version: s.ip_version,
+        cookies_from: s.cookies_from,
+        audio_bitrate: s.audio_bitrate,
+        keep_awake: s.keep_awake,
+        skip_duplicates: s.skip_duplicates,
+        dedup: s.deduplicate_files,
+        gallery_limit: s.gallery_items(),
+    };
     let handle: Handle = Arc::default();
     shared.lock().unwrap().state = State::Running;
-    let mut child = match ytdlp().args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
-        Ok(child) => child,
-        Err(_) => {
-            shared.lock().unwrap().state = State::Failed(MISSING.into());
-            return handle;
+    let job = handle.clone();
+    let worker = thread::spawn(move || {
+        if let Some(old) = previous.and_then(|p| p.lock().unwrap().worker.take()) {
+            let _ = old.join();
         }
-    };
-    #[cfg(not(target_os = "macos"))]
-    let _ = keep_awake;
-    #[cfg(target_os = "macos")]
-    if keep_awake {
-        // caffeinate exits on its own when yt-dlp does
-        let _ = command("caffeinate").args(["-i", "-w", &child.id().to_string()]).spawn();
+        run(task, options, &shared, &job);
+    });
+    handle.lock().unwrap().worker = Some(worker);
+    handle
+}
+
+/// The last word on a job, unless the user stopped or paused it meanwhile.
+fn finish(shared: &Shared, state: State) {
+    let mut p = shared.lock().unwrap();
+    (p.speed, p.eta) = (None, None);
+    if !matches!(p.state, State::Stopped | State::Paused) {
+        if let State::Done(file) = &state {
+            p.total = fs::metadata(file).ok().map(|m| m.len() as f64);
+        }
+        p.state = state;
     }
-    let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    *handle.lock().unwrap() = Some(child);
-    let child = handle.clone();
-    thread::spawn(move || {
-        let stderr = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            BufReader::new(err).read_to_end(&mut bytes).ok();
-            String::from_utf8_lossy(&bytes).into_owned()
-        });
-        let mut file = None;
-        // Lossy, not lines(): a byte that isn't UTF-8 must not stop the reading. That closes the
-        // pipe, and yt-dlp's next print fails the download ("[Errno 22]" on Windows)
-        for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim_end_matches('\r');
-            let mut p = shared.lock().unwrap();
-            let num = |v: &str| v.parse::<f64>().ok();
-            if let Some(v) = line.strip_prefix("@t ") {
-                p.title = v.into();
-            } else if let Some(v) = line.strip_prefix("@u ") {
-                p.uploader = if v == "NA" { String::new() } else { v.into() };
-            } else if let Some(v) = line.strip_prefix("@d ") {
-                p.seconds = num(v);
-            } else if let Some((id, url)) = line.strip_prefix("@th ").and_then(|v| v.split_once(' ')) {
-                let (id, url, shared) = (id.to_string(), url.to_string(), shared.clone());
-                thread::spawn(move || {
-                    if let Some(path) = thumbnail(&id, &url) {
-                        shared.lock().unwrap().thumb = Some(path);
-                    }
-                });
-            } else if let Some(v) = line.strip_prefix("@o ") {
-                p.planned = Some(PathBuf::from(v));
-            } else if let Some(v) = line.strip_prefix("@l ") {
-                p.live = v == "True";
-            } else if let Some(v) = line.strip_prefix("@f ") {
-                file = Some(PathBuf::from(v));
-            } else if let Some(v) = line.strip_prefix("@p ") {
-                let f: Vec<_> = v.split_whitespace().map(num).collect();
-                if let [done, total, speed, eta] = f[..] {
-                    (p.done, p.total, p.speed, p.eta) = (done.unwrap_or(0.), total, speed, eta);
+}
+
+fn run(mut task: Task, o: Options, shared: &Shared, handle: &Handle) {
+    let cancel = handle.lock().unwrap().cancel.clone();
+    if cancel.is_cancelled() {
+        return;
+    }
+    // yt-dlp keeps its own record (--download-archive); the native engines record the link
+    let archive = o.skip_duplicates.then(dedup::archive_path).flatten();
+    let url = task.url.clone();
+    let recorded = || archive.as_ref().and_then(|p| dedup::Archive::open(p).ok()).is_some_and(|a| a.contains_url(&url));
+    if task.engine != EngineKind::YtDlp && recorded() {
+        return finish(shared, State::Skipped);
+    }
+    let mut engine = task.engine;
+    let mut media = task.url.clone();
+    if engine == EngineKind::Connector {
+        match resolve_connector(&task.url, o.ip_version, o.cookies_from) {
+            Ok(found) => {
+                engine = adjusted(found.kind, &found.media_url, task.audio, task.format);
+                media = found.media_url;
+                task.auth = found.auth;
+                task.title_hint.get_or_insert(found.title);
+                // A connector download is never from a saved lookup, so the link is the last argument
+                if let Some(last) = task.args.last_mut() {
+                    last.clone_from(&media);
                 }
             }
+            Err(error) => return finish(shared, State::Failed(friendly_native(&error))),
         }
-        let ok = child.lock().unwrap().as_mut().and_then(|c| c.wait().ok()).is_some_and(|s| s.success());
-        let errors = stderr.join().unwrap_or_default();
-        // yt-dlp prints no final path when it skips the video; the .srt sits next to where the video would be
-        if ok && format == "srt" {
-            file = shared.lock().unwrap().planned.as_deref().and_then(subtitle_file);
-        }
-        let mut failure = None;
-        if let (true, Some(path), Some((ext, encoder))) = (ok, &file, converted(format)) {
-            file = convert(path, ext, encoder);
-            failure = file.is_none().then_some(CONVERT_FAILED);
-        }
-        if ok && format == "srt" && file.is_none() {
-            failure = Some(NO_SUBTITLES);
-        }
-        if let (true, None, Some(path)) = (ok, failure, &file) {
-            file = deliver(path, &dir);
-            failure = file.is_none().then_some(SAVE_FAILED);
-        }
-        let mut p = shared.lock().unwrap();
-        p.state = match (&p.state, ok, file) {
-            (State::Stopped, ..) => State::Stopped,
-            (State::Paused, ..) => State::Paused,
-            _ if failure.is_some() => State::Failed(failure.unwrap_or_default().into()),
-            (_, true, Some(file)) => {
-                p.total = std::fs::metadata(&file).ok().map(|m| m.len() as f64);
-                State::Done(file)
+    }
+    let mut pictures = None;
+    // Smart mode skipped lookup. Social posts can also turn out to contain a video.
+    let lookup_images = engine == EngineKind::Image && (task.title_hint.is_none() || is_social(&media));
+    if lookup_images {
+        match extract_images(&media, o.cookies_from, o.ip_version, o.gallery_limit, &task.auth) {
+            Ok((collection, auth, _)) => {
+                pictures = Some(collection);
+                task.auth = auth;
             }
-            _ => State::Failed(friendly(&errors)),
+            Err(_) if is_social(&media) => engine = EngineKind::YtDlp,
+            Err(error) => return finish(shared, State::Failed(friendly_native(&error))),
+        }
+    }
+    if let Some(parent) = archive.as_ref().and_then(|p| p.parent()) {
+        let _ = fs::create_dir_all(parent);
+    }
+    if engine == EngineKind::YtDlp {
+        let (state, fallback) = run_ytdlp(&task, o, shared, handle);
+        let other = (fallback && !task.audio && !cancel.is_cancelled())
+            .then(|| self::fallback(&media, o.cookies_from, o.ip_version, o.gallery_limit, &task.auth, !lookup_images))
+            .flatten();
+        (engine, task.auth) = match other {
+            Some(Fetched::DirectFile(file)) => (EngineKind::Direct, file.auth),
+            Some(Fetched::Image(image)) => {
+                let auth = image.auth.clone();
+                pictures = Some(image::ImageCollection {
+                    title: image.title.clone(),
+                    uploader: image.uploader.clone(),
+                    items: vec![image.into_item()],
+                });
+                (EngineKind::Image, auth)
+            }
+            Some(Fetched::Gallery(gallery)) => {
+                pictures = Some(image::ImageCollection {
+                    title: gallery.title,
+                    uploader: gallery.uploader,
+                    items: gallery.items.into_iter().map(ImageInfo::into_item).collect(),
+                });
+                (EngineKind::Image, gallery.auth)
+            }
+            _ => return finish(shared, state),
         };
+        // yt-dlp's record doesn't know about what the native engines saved
+        if recorded() {
+            return finish(shared, State::Skipped);
+        }
+    }
+    run_native(engine, media, pictures, &task, o, shared, cancel);
+    if let (Some(path), State::Done(_)) = (archive, &shared.lock().unwrap().state)
+        && let Ok(mut archive) = dedup::Archive::open(path)
+    {
+        let _ = archive.record_url(&task.url);
+    }
+}
+
+fn run_native(engine: EngineKind, url: String, pictures: Option<image::ImageCollection>, task: &Task, o: Options, shared: &Shared, cancel: CancelFlag) {
+    let (dir, temp, hint) = (task.dir.clone(), task.temp.clone(), task.title_hint.clone());
+    shared.lock().unwrap().photo = engine == EngineKind::Image;
+    #[cfg(target_os = "macos")]
+    let awake = o.keep_awake.then(|| command("caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn().ok()).flatten();
+    #[cfg(not(target_os = "macos"))]
+    let _ = o.keep_awake;
+    let auth = task.auth.clone();
+    let worker = match engine {
+        EngineKind::Hls => hls::download_with_auth(
+            url, task.height, task.format, task.audio, o.audio_bitrate, hint, dir, temp, o.speed_limit,
+            o.fragments, o.ip_version, o.dedup, task.overwrite_mode, auth, shared.clone(), cancel,
+        ),
+        EngineKind::Image => image::download_with_auth(url, pictures, task.image_format, hint, dir, temp, o.ip_version, o.dedup, task.overwrite_mode, auth, shared.clone(), cancel),
+        _ => direct::download_with_auth(url, dir, temp, hint, o.speed_limit, o.fragments, o.ip_version, o.dedup, task.overwrite_mode, auth, shared.clone(), cancel),
+    };
+    if worker.join().is_err() {
+        finish(shared, State::Failed(FAILED.into()));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(mut awake) = awake {
+        let _ = awake.kill();
+        let _ = awake.wait();
+    }
+}
+
+/// Runs yt-dlp into the task's temp folder, then moves the finished files to `dir`. Returns how it
+/// ended, and whether the link may hold something the native engines can take instead.
+fn run_ytdlp(task: &Task, o: Options, shared: &Shared, handle: &Handle) -> (State, bool) {
+    let format = task.format;
+    let (out, err) = {
+        // Spawned under the lock, so a stop can't slip between the check and the process
+        let mut job = handle.lock().unwrap();
+        if job.cancel.is_cancelled() {
+            return (State::Stopped, false);
+        }
+        let mut child = match ytdlp().args(&task.args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            Ok(child) => child,
+            Err(_) => return (State::Failed(MISSING.into()), false),
+        };
+        #[cfg(target_os = "macos")]
+        if o.keep_awake {
+            // caffeinate exits on its own when yt-dlp does
+            let _ = command("caffeinate").args(["-i", "-w", &child.id().to_string()]).spawn();
+        }
+        let pipes = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        job.child = Some(child);
+        pipes
+    };
+    let stderr = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        BufReader::new(err).read_to_end(&mut bytes).ok();
+        String::from_utf8_lossy(&bytes).into_owned()
     });
-    handle
+    let mut file = None;
+    let mut started = false;
+    // Lossy, not lines(): a byte that isn't UTF-8 must not stop the reading. That closes the
+    // pipe, and yt-dlp's next print fails the download ("[Errno 22]" on Windows)
+    for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&line);
+        let line = line.trim_end_matches('\r');
+        let mut p = shared.lock().unwrap();
+        let num = |v: &str| v.parse::<f64>().ok();
+        if let Some(v) = line.strip_prefix("@t ") {
+            p.title = v.into();
+            started = true;
+        } else if let Some(v) = line.strip_prefix("@u ") {
+            p.uploader = if v == "NA" { String::new() } else { v.into() };
+        } else if let Some(v) = line.strip_prefix("@d ") {
+            p.seconds = num(v);
+        } else if let Some((id, url)) = line.strip_prefix("@th ").and_then(|v| v.split_once(' ')) {
+            let (id, url, shared) = (id.to_string(), url.to_string(), shared.clone());
+            thread::spawn(move || {
+                if let Some(path) = thumbnail(&id, &url) {
+                    shared.lock().unwrap().thumb = Some(path);
+                }
+            });
+        } else if let Some(v) = line.strip_prefix("@o ") {
+            p.planned = Some(PathBuf::from(v));
+        } else if let Some(v) = line.strip_prefix("@l ") {
+            p.live = v == "True";
+        } else if let Some(v) = line.strip_prefix("@f ") {
+            file = Some(PathBuf::from(v));
+        } else if let Some(v) = line.strip_prefix("@p ") {
+            let f: Vec<_> = v.split_whitespace().map(num).collect();
+            if let [done, total, speed, eta] = f[..] {
+                (p.done, p.total, p.speed, p.eta) = (done.unwrap_or(0.), total, speed, eta);
+            }
+        }
+    }
+    let ok = handle.lock().unwrap().child.as_mut().and_then(|c| c.wait().ok()).is_some_and(|s| s.success());
+    let errors = stderr.join().unwrap_or_default();
+    // An archived video is skipped without a word: success, and not even its title
+    if ok && !started && file.is_none() && task.args.iter().any(|a| a == "--download-archive") {
+        return (State::Skipped, false);
+    }
+    // yt-dlp prints no final path when it skips the video; the .srt sits next to where the video would be
+    if ok && format == "srt" {
+        file = shared.lock().unwrap().planned.as_deref().and_then(subtitle_file);
+    }
+    let mut failure = None;
+    if let (true, Some(path), Some((ext, encoder))) = (ok, &file, converted(format)) {
+        file = convert(path, ext, encoder);
+        failure = file.is_none().then_some(CONVERT_FAILED);
+    }
+    if ok && format == "srt" && file.is_none() {
+        failure = Some(NO_SUBTITLES);
+    }
+    if let (true, None, Some(path)) = (ok, failure, &file) {
+        file = deliver(path, &task.dir, task.overwrite_mode);
+        failure = file.is_none().then_some(SAVE_FAILED);
+    }
+    match (failure, ok, file) {
+        (Some(failure), ..) => (State::Failed(failure.into()), false),
+        (None, true, Some(file)) => {
+            if o.dedup
+                && let Some(store) = dedup::content_store_dir()
+            {
+                // The finished file stands if the store is unavailable or on another drive
+                let _ = dedup::deduplicate_file(&store, &file);
+            }
+            (State::Done(file), false)
+        }
+        _ => (State::Failed(friendly(&errors)), no_video(&errors)),
+    }
+}
+
+/// yt-dlp read the link and found no video in it.
+fn no_video(stderr: &str) -> bool {
+    ["Unsupported URL", "There is no video in this post", "No video formats found"].iter().any(|m| stderr.contains(m))
 }
 
 /// The newest "<video name>.<lang>.srt" next to `planned` ("<video name>.mp4").
@@ -357,21 +648,16 @@ fn subtitle_file(planned: &Path) -> Option<PathBuf> {
         .map(|e| e.path())
 }
 
-/// Moves everything the download left in its temp folder (the file, and a thumbnail or another
-/// subtitle file next to it) into `dir`, replacing files of the same name, then removes the folder.
-fn deliver(file: &Path, dir: &Path) -> Option<PathBuf> {
+/// Moves the finished file, then everything else the download left in its temp folder (a thumbnail
+/// or another subtitle file) into `dir`, and removes the folder. `mode` is for names taken there.
+fn deliver(file: &Path, dir: &Path, mode: &str) -> Option<PathBuf> {
     let temp = file.parent()?;
-    fs::create_dir_all(dir).ok()?;
-    for entry in fs::read_dir(temp).ok()?.flatten() {
-        let to = dir.join(entry.file_name());
-        // rename can't cross drives (an external disk, a network folder)
-        if fs::rename(entry.path(), &to).is_err() {
-            fs::copy(entry.path(), &to).ok()?;
-            let _ = fs::remove_file(entry.path());
-        }
+    let delivered = deliver_file(file, dir, mode)?;
+    // ponytail: each name is numbered on its own; pair them if "(2)" sidecars ever drift apart
+    for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
+        deliver_file(&entry.path(), dir, mode)?;
     }
-    let _ = fs::remove_dir(temp);
-    Some(dir.join(file.file_name()?))
+    Some(delivered)
 }
 
 /// FLAC from yt-dlp to ALAC, AIFF or WavPack next to it, keeping the tags. The FLAC goes afterwards.
@@ -404,8 +690,10 @@ pub fn pause(handle: &Handle, shared: &Shared) {
 
 fn halt(handle: &Handle, shared: &Shared, state: State) {
     shared.lock().unwrap().state = state;
+    let mut job = handle.lock().unwrap();
+    job.cancel.cancel();
     // ponytail: kills yt-dlp only; a running ffmpeg merge stays behind
-    if let Some(child) = handle.lock().unwrap().as_mut() {
+    if let Some(child) = job.child.as_mut() {
         let _ = child.kill();
     }
 }
@@ -413,19 +701,21 @@ fn halt(handle: &Handle, shared: &Shared, state: State) {
 /// Stops and deletes the partial files: all of them live in the download's own temp folder.
 pub fn cancel(handle: &Handle, shared: &Shared, temp: PathBuf) {
     stop(handle, shared);
-    let handle = handle.clone();
-    thread::spawn(move || {
-        // Wait for yt-dlp to exit so it can't write the files again
-        if let Some(child) = handle.lock().unwrap().as_mut() {
-            let _ = child.wait();
+    let mut job = handle.lock().unwrap();
+    let worker = job.worker.take();
+    // Becomes the job's worker, so a retry also waits for the removal
+    job.worker = Some(thread::spawn(move || {
+        // Wait for the download to end so it can't write the files again
+        if let Some(worker) = worker {
+            let _ = worker.join();
         }
         let _ = fs::remove_dir_all(temp);
-    });
+    }));
 }
 
 /// Live streams: yt-dlp stops recording and keeps what it has, like Ctrl+C in a terminal.
 pub fn stop_and_save(handle: &Handle) {
-    if let Some(child) = handle.lock().unwrap().as_mut() {
+    if let Some(child) = handle.lock().unwrap().child.as_mut() {
         #[cfg(unix)]
         let _ = command("kill").args(["-INT", &child.id().to_string()]).status();
         // ponytail: a child without a console can't get Ctrl+C on Windows; the menu disables this there
@@ -435,6 +725,11 @@ pub fn stop_and_save(handle: &Handle) {
 }
 
 /// yt-dlp's last error line, reworded for the common cases (like friendlyError() in the web page).
+fn mentions_internal_program(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    ["yt-dlp", "ffmpeg", "ffprobe", "deno", "gallery-dl"].iter().any(|name| lower.contains(name))
+}
+
 pub fn friendly(stderr: &str) -> String {
     let line = stderr
         .lines()
@@ -453,8 +748,7 @@ pub fn friendly(stderr: &str) -> String {
         // Drop the "[youtube] abc123: " prefix
         let message = line.split_once("]: ").or(line.split_once(": ")).filter(|_| line.starts_with('[')).map_or(line, |(_, m)| m);
         // Messages naming the programs underneath ("report this to yt-dlp") only confuse people
-        let lower = message.to_lowercase();
-        if lower.trim().is_empty() || ["yt-dlp", "ffmpeg", "ffprobe", "deno"].iter().any(|name| lower.contains(name)) {
+        if message.trim().is_empty() || mentions_internal_program(message) {
             "download failed".into()
         } else {
             message.into()
@@ -517,6 +811,9 @@ pub struct Info {
     pub info_json: Option<PathBuf>,
     /// (height, fps, approximate bytes with audio), tallest first
     pub qualities: Vec<(u32, Option<f64>, Option<f64>)>,
+    pub auth: RequestAuth,
+    /// A stream caught in the browser: download this link, not the pasted page
+    pub captured: Option<String>,
 }
 
 pub struct Entry {
@@ -531,16 +828,242 @@ pub struct Playlist {
     pub entries: Vec<Entry>,
 }
 
+pub struct ImageInfo {
+    pub url: String,
+    pub title: String,
+    pub uploader: String,
+    pub ext: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub thumb: Option<PathBuf>,
+    pub auth: RequestAuth,
+    /// A resolved image URL to download in place of the original page.
+    pub captured: Option<String>,
+}
+
+impl ImageInfo {
+    fn into_item(self) -> image::ImageItem {
+        image::ImageItem { url: self.url, title: self.title, ext: self.ext, width: self.width, height: self.height }
+    }
+}
+
+pub struct Gallery {
+    pub title: String,
+    pub uploader: String,
+    pub items: Vec<ImageInfo>,
+    pub auth: RequestAuth,
+}
+
+pub struct DirectInfo {
+    pub url: String,
+    pub filename: String,
+    pub content_type: Option<String>,
+    pub total_bytes: Option<u64>,
+    /// Whether the server can resume it; the dialog has nothing to show for this
+    #[allow(dead_code)]
+    pub accepts_ranges: bool,
+    pub auth: RequestAuth,
+    /// See `Info::captured`
+    pub captured: Option<String>,
+}
+
 pub enum Fetched {
     Video(Info),
     Playlist(Playlist),
+    Image(ImageInfo),
+    Gallery(Gallery),
+    DirectFile(DirectInfo),
+}
+
+/// X and Instagram posts hold photos or a video, and the link doesn't say which.
+fn is_social(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else { return false };
+    let host = url.host_str().unwrap_or_default();
+    ["x.com", "twitter.com", "instagram.com"].iter().any(|site| host == *site || host.ends_with(&format!(".{site}")))
+}
+
+/// At most `limit` pictures, whichever extractor read the gallery.
+fn first_pictures(mut found: image::ImageCollection, limit: usize) -> image::ImageCollection {
+    found.items.truncate(limit);
+    found
+}
+
+fn image_lookup_with_auth(url: &str, ip_version: &str, limit: usize, auth: &RequestAuth) -> Result<Fetched, String> {
+    let found = image::extract_with_auth(url, ip_version, auth).map_err(|e| friendly_native(&e))?;
+    Ok(fetched_images(first_pictures(found, limit), auth.clone(), false))
+}
+
+fn extract_images(url: &str, cookies_from: &str, ip_version: &str, limit: usize, auth: &RequestAuth) -> Result<(image::ImageCollection, RequestAuth, bool), String> {
+    let native = || {
+        let auth = if auth.is_empty() && image::is_instagram_post(url) { image::instagram_auth(cookies_from) } else { auth.clone() };
+        image::extract_with_auth(url, ip_version, &auth).map(|found| (found, auth, false))
+    };
+    let gallery = || {
+        if !crate::tools::has_gallery_dl() {
+            return None;
+        }
+        gallery_dl::extract(url, cookies_from, limit).ok().map(|(found, auth)| (found, auth, true))
+    };
+    let found = if image::is_natively_covered(url) {
+        native().or_else(|error| gallery().ok_or(error))
+    } else {
+        gallery().map_or_else(native, Ok)
+    };
+    found.map(|(found, auth, resolved)| (first_pictures(found, limit), auth, resolved))
+}
+
+fn image_lookup(url: &str, cookies_from: &str, ip_version: &str, limit: usize, auth: &RequestAuth) -> Result<Fetched, String> {
+    extract_images(url, cookies_from, ip_version, limit, auth)
+        .map(|(found, auth, resolved)| fetched_images(found, auth, resolved))
+        .map_err(|e| friendly_native(&e))
+}
+
+fn fetched_images(found: image::ImageCollection, auth: RequestAuth, resolved: bool) -> Fetched {
+    let uploader = found.uploader;
+    let mut items: Vec<ImageInfo> = found
+        .items
+        .into_iter()
+        .map(|i| ImageInfo { url: i.url, title: i.title, uploader: uploader.clone(), ext: i.ext, width: i.width, height: i.height, thumb: None, auth: auth.clone(), captured: None })
+        .collect();
+    match items.len() {
+        1 => {
+            let mut one = items.remove(0);
+            one.title = found.title;
+            one.thumb = image_thumb(&one.url);
+            one.captured = resolved.then(|| one.url.clone());
+            Fetched::Image(one)
+        }
+        _ => Fetched::Gallery(Gallery { title: found.title, uploader, items, auth }),
+    }
+}
+
+fn image_thumb(url: &str) -> Option<PathBuf> {
+    thumbnail(&hex::encode(Sha256::digest(url))[..32], url)
+}
+
+/// A file behind a link. A web page is an error, and so is an untyped answer when `typed` is set.
+fn direct_lookup_with_auth(url: &str, ip_version: &str, typed: bool, auth: &RequestAuth) -> Result<Fetched, String> {
+    let file = direct::probe_with_auth(url, ip_version, auth).map_err(|e| friendly_native(&e))?;
+    let mime = file.content_type.as_deref().map(|m| m.split(';').next().unwrap_or_default().trim().to_ascii_lowercase());
+    match mime.as_deref() {
+        Some("text/html" | "application/xhtml+xml") => Err(WEB_PAGE.into()),
+        None if typed => Err(UNTYPED_FILE.into()),
+        // The picture engine reads these; it can't convert others (SVG, AVIF), which stay files
+        Some(m @ ("image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp" | "image/tiff")) => {
+            let stem = file.filename.rsplit_once('.').map_or(file.filename.as_str(), |(stem, _)| stem);
+            Ok(Fetched::Image(ImageInfo {
+                title: stem.into(),
+                uploader: String::new(),
+                ext: m.trim_start_matches("image/").replace("jpeg", "jpg"),
+                width: None,
+                height: None,
+                thumb: image_thumb(&file.final_url),
+                url: url.into(),
+                auth: auth.clone(),
+                captured: None,
+            }))
+        }
+        _ => Ok(Fetched::DirectFile(DirectInfo {
+            url: url.into(),
+            filename: file.filename,
+            content_type: file.content_type,
+            total_bytes: file.total_bytes,
+            accepts_ranges: file.accepts_ranges,
+            auth: auth.clone(),
+            captured: None,
+        })),
+    }
+}
+
+/// What a link yt-dlp found no video in still offers: a file, or the pictures on the page.
+/// Probe unfamiliar links before trying a page extractor, since the link may be a large file.
+fn fallback(url: &str, cookies_from: &str, ip_version: &str, limit: usize, auth: &RequestAuth, try_images: bool) -> Option<Fetched> {
+    if image::is_natively_covered(url) {
+        return try_images.then(|| image_lookup(url, cookies_from, ip_version, limit, auth).ok()).flatten();
+    }
+    match direct_lookup_with_auth(url, ip_version, true, auth) {
+        Ok(found) => Some(found),
+        Err(error) if try_images && error == WEB_PAGE => image_lookup(url, cookies_from, ip_version, limit, auth).ok(),
+        Err(_) if try_images => image_lookup_with_auth(url, ip_version, limit, auth).ok(),
+        Err(_) => None,
+    }
+}
+
+/// (height, fps, size) per resolution of a stream, tallest first, like `Info::qualities`.
+fn stream_qualities(mut variants: Vec<hls::HlsVariant>) -> Vec<(u32, Option<f64>, Option<f64>)> {
+    variants.sort_by_key(|v| std::cmp::Reverse((v.height, v.bandwidth)));
+    variants.dedup_by_key(|v| v.height);
+    variants.into_iter().filter_map(|v| Some((v.height?, v.fps, None))).collect()
+}
+
+fn hls_lookup_with_auth(url: &str, ip_version: &str, title: Option<String>, auth: &RequestAuth) -> Result<Fetched, String> {
+    let (seconds, qualities) = match hls::lookup_with_auth(url, ip_version, auth).map_err(|e| friendly_native(&e))? {
+        hls::ParsedPlaylist::Master(variants) => (None, stream_qualities(variants)),
+        hls::ParsedPlaylist::Media { total_duration, .. } => (Some(total_duration), Vec::new()),
+    };
+    let title = title.unwrap_or_else(|| hls::title_from_url(url));
+    Ok(Fetched::Video(Info { thumb: None, title, uploader: String::new(), seconds, info_json: None, qualities, auth: auth.clone(), captured: None }))
+}
+
+pub fn loaded_connectors() -> Vec<connector::ConnectorManifest> {
+    connector::connectors_dir().map_or_else(Vec::new, |dir| connector::load_connectors(&dir))
+}
+
+fn resolve_connector(url: &str, ip_version: &str, cookies_from: &str) -> Result<connector::ConnectorExtraction, String> {
+    let connectors = loaded_connectors();
+    let found = connector::match_url(&connectors, url).ok_or("no connector for this link")?;
+    connector::extract_with_connector_auth(found, url, ip_version, cookies_from)
+}
+
+fn connector_lookup(url: &str, cookies_from: &str, ip_version: &str, limit: usize) -> Result<Fetched, String> {
+    let found = resolve_connector(url, ip_version, cookies_from).map_err(|e| friendly_native(&e))?;
+    let (media, title, auth) = (found.media_url, found.title, found.auth);
+    Ok(match found.kind {
+        EngineKind::Hls => hls_lookup_with_auth(&media, ip_version, Some(title), &auth)?,
+        EngineKind::Image => match image_lookup_with_auth(&media, ip_version, limit, &auth)? {
+            Fetched::Image(image) => Fetched::Image(ImageInfo { title, ..image }),
+            other => other,
+        },
+        EngineKind::Direct => match direct_lookup_with_auth(&media, ip_version, false, &auth)? {
+            Fetched::Image(image) => Fetched::Image(ImageInfo { title, ..image }),
+            Fetched::DirectFile(file) => {
+                Fetched::DirectFile(DirectInfo { filename: direct::download_name(Some(&title), &file.filename), ..file })
+            }
+            other => other,
+        },
+        EngineKind::YtDlp | EngineKind::Connector => match ytdlp_lookup(&media, cookies_from, ip_version, limit, true)? {
+            // The saved lookup would skip the connector at download time
+            Fetched::Video(info) => Fetched::Video(Info { title, info_json: None, auth, ..info }),
+            other => other,
+        },
+    })
 }
 
 // ponytail: first 300 entries only; page through with --playlist-items if people need more
 const PLAYLIST_LIMIT: &str = "1:300";
 
-/// What a link points to: one video (with its qualities) or a playlist (with its entries).
-pub fn lookup(url: &str, cookies_from: &str) -> Result<Fetched, String> {
+/// What a link points to: a video (with its qualities), a playlist (with its entries), one or
+/// more pictures, or a plain file. `prefer_image` is set when the toolbar says "image", and a
+/// gallery lists at most `limit` pictures.
+pub fn lookup(url: &str, cookies_from: &str, prefer_image: bool, ip_version: &str, limit: usize) -> Result<Fetched, String> {
+    match engine::classify_url(url, prefer_image) {
+        EngineKind::Connector => connector_lookup(url, cookies_from, ip_version, limit),
+        EngineKind::Hls => hls_lookup_with_auth(url, ip_version, None, &RequestAuth::default()),
+        // No pictures there (a video post, an unreadable page): the video reader gets a try
+        EngineKind::Image => {
+            image_lookup(url, cookies_from, ip_version, limit, &RequestAuth::default())
+                .or_else(|error| ytdlp_lookup(url, cookies_from, ip_version, limit, false).map_err(|_| error))
+        }
+        // ".mp4" can also be a viewer page around the video
+        EngineKind::Direct => match direct_lookup_with_auth(url, ip_version, false, &RequestAuth::default()) {
+            Err(error) if error == WEB_PAGE => ytdlp_lookup(url, cookies_from, ip_version, limit, true),
+            found => found,
+        },
+        EngineKind::YtDlp => ytdlp_lookup(url, cookies_from, ip_version, limit, true),
+    }
+}
+
+fn ytdlp_lookup(url: &str, cookies_from: &str, ip_version: &str, limit: usize, image_fallback: bool) -> Result<Fetched, String> {
     let mut cmd = ytdlp();
     cmd.args(["-J", "--flat-playlist", "--playlist-items", PLAYLIST_LIMIT]);
     if cookies_from != "none" {
@@ -548,18 +1071,127 @@ pub fn lookup(url: &str, cookies_from: &str) -> Result<Fetched, String> {
     }
     let out = cmd.args(["--", url]).output().map_err(|_| MISSING.to_string())?;
     if !out.status.success() {
-        return Err(friendly(&String::from_utf8_lossy(&out.stderr)));
+        let errors = String::from_utf8_lossy(&out.stderr);
+        if no_video(&errors)
+            && let Some(found) = fallback(url, cookies_from, ip_version, limit, &RequestAuth::default(), image_fallback)
+        {
+            return Ok(found);
+        }
+        return Err(friendly(&errors));
     }
     // Some extractors print several objects; the first is the one asked for
     let first = out.stdout.split(|b| *b == b'\n').next().unwrap_or_default();
     let j: serde_json::Value = serde_json::from_slice(first).map_err(|e| e.to_string())?;
     if j["_type"] == "playlist" {
-        return Ok(Fetched::Playlist(parse_playlist(&j)));
+        let list = parse_playlist(&j);
+        // A photos-only carousel can come back as a playlist with no videos in it
+        if list.entries.is_empty() && image::is_instagram_post(url) {
+            if !image_fallback {
+                return Err(NO_PHOTOS.into());
+            }
+            if let Some(found) = fallback(url, cookies_from, ip_version, limit, &RequestAuth::default(), true) {
+                return Ok(found);
+            }
+        }
+        return Ok(Fetched::Playlist(list));
     }
     let mut info = parse_info(&j);
     info.thumb = thumbnail(j["id"].as_str().unwrap_or_default(), j["thumbnail"].as_str().unwrap_or_default());
     info.info_json = save_info(j["id"].as_str().unwrap_or_default(), first);
     Ok(Fetched::Video(info))
+}
+
+const INSTAGRAM_LOGIN: &str = "https://www.instagram.com/accounts/login/";
+
+/// Where to sign in for a link, and which cookies and streams to keep from that window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignInTarget {
+    /// Name of the saved cookie file
+    pub site_id: String,
+    pub url: String,
+    pub domains: Vec<String>,
+    /// Also watch for the stream the page plays
+    pub capture_media: bool,
+}
+
+pub fn instagram_target() -> SignInTarget {
+    SignInTarget { site_id: "instagram".into(), url: INSTAGRAM_LOGIN.into(), domains: vec!["instagram.com".into()], capture_media: false }
+}
+
+pub fn sign_in_target(url: &str) -> Option<SignInTarget> {
+    target_among(&loaded_connectors(), url)
+}
+
+fn target_among(connectors: &[connector::ConnectorManifest], url: &str) -> Option<SignInTarget> {
+    if let Some(c) = connector::match_url(connectors, url) {
+        let start = c.login_url.clone().unwrap_or_else(|| url.into());
+        return Some(SignInTarget { site_id: c.id.clone(), url: start, domains: c.domains.clone(), capture_media: true });
+    }
+    if image::is_instagram_post(url) || connector::host_allowed(url, &["instagram.com".into()]) {
+        return Some(instagram_target());
+    }
+    let host = url::Url::parse(url).ok().filter(|_| is_web(url))?.host_str()?.to_string();
+    Some(SignInTarget { site_id: host.clone(), url: url.into(), domains: vec![host], capture_media: true })
+}
+
+/// Whether a browser window's cookies are worth saving. Instagram gives visitors cookies too;
+/// only "sessionid" means someone signed in.
+fn signed_in(site_id: &str, cookies: &[cookies::StoredCookie]) -> bool {
+    !cookies.is_empty() && (site_id != "instagram" || cookies.iter().any(|c| c.name == "sessionid" && !c.value.is_empty()))
+}
+
+/// Keeps a sign-in's cookies. False if there was none to keep or it couldn't be written.
+pub fn save_session(site_id: &str, found: &[cookies::StoredCookie]) -> bool {
+    signed_in(site_id, found) && cookies::save_site_cookies(site_id, found).is_ok()
+}
+
+/// Opens a browser window to sign in, then reads the link again: the stream the window played
+/// if it played one, else the pasted link with the new cookies. Blocks until the window closes.
+pub fn browser_sign_in_and_lookup(
+    target: SignInTarget,
+    original_url: String,
+    cookies_from: &'static str,
+    prefer_image: bool,
+    ip_version: &'static str,
+    limit: usize,
+    cancel: engine::CancelFlag,
+) -> Result<Fetched, String> {
+    let capture = browser::sign_in_and_capture(&target.url, &target.domains, target.capture_media, cancel.clone())
+        .map_err(|e| friendly_native(&e))?;
+    // Cancelled in Lupo: nothing is kept
+    if cancel.is_cancelled() {
+        return Err(FAILED.into());
+    }
+    save_session(&target.site_id, &capture.cookies);
+    let media = [EngineKind::Hls, EngineKind::Direct, EngineKind::Image]
+        .into_iter()
+        .find_map(|kind| capture.media.iter().find(|m| m.kind == kind));
+    match media {
+        Some(media) => {
+            let title = media.title.clone().or_else(|| capture.title.clone());
+            let auth = RequestAuth::for_domains(target.domains, media.headers.clone(), capture.cookies.clone());
+            captured_lookup(media.kind, &media.url, title, ip_version, limit, &auth)
+        }
+        None => lookup(&original_url, cookies_from, prefer_image, ip_version, limit),
+    }
+}
+
+/// Looks up a link the browser window played, named after its page.
+fn captured_lookup(kind: EngineKind, url: &str, title: Option<String>, ip_version: &str, limit: usize, auth: &RequestAuth) -> Result<Fetched, String> {
+    let found = match kind {
+        EngineKind::Hls => hls_lookup_with_auth(url, ip_version, title.clone(), auth)?,
+        EngineKind::Image => image_lookup_with_auth(url, ip_version, limit, auth)?,
+        _ => direct_lookup_with_auth(url, ip_version, false, auth)?,
+    };
+    let captured = Some(url.to_string());
+    Ok(match found {
+        Fetched::Video(info) => Fetched::Video(Info { captured, ..info }),
+        Fetched::Image(image) => Fetched::Image(ImageInfo { title: title.unwrap_or_else(|| image.title.clone()), captured, ..image }),
+        Fetched::DirectFile(file) => {
+            Fetched::DirectFile(DirectInfo { filename: direct::download_name(title.as_deref(), &file.filename), captured, ..file })
+        }
+        other => other,
+    })
 }
 
 fn parse_playlist(j: &serde_json::Value) -> Playlist {
@@ -607,6 +1239,8 @@ fn parse_info(j: &serde_json::Value) -> Info {
     Info {
         thumb: None,
         info_json: None,
+        auth: RequestAuth::default(),
+        captured: None,
         title: text(&j["title"]),
         uploader: text(&j["uploader"]),
         seconds: j["duration"].as_f64(),
@@ -619,6 +1253,27 @@ fn parse_info(j: &serde_json::Value) -> Info {
             })
             .collect(),
     }
+}
+
+/// The yt-dlp path of `start_job`, as the network tests drive it.
+#[cfg(test)]
+fn start(args: Vec<String>, format: &'static str, dir: PathBuf, shared: Shared, keep_awake: bool) -> Handle {
+    let temp = dir.join(".t");
+    let task = Task {
+        engine: EngineKind::YtDlp,
+        url: String::new(),
+        audio: false,
+        height: None,
+        format,
+        image_format: "original",
+        title_hint: None,
+        args,
+        dir,
+        temp,
+        auth: RequestAuth::default(),
+        overwrite_mode: "replace",
+    };
+    start_job(task, &Settings { keep_awake, ..Default::default() }, shared, None)
 }
 
 #[cfg(test)]
@@ -673,6 +1328,222 @@ mod tests {
         assert!(!quiet.contains(&"bv*+ba/b".into()) && !quiet.contains(&"--merge-output-format".into()));
         assert!(!args(&req(true, "mp3"), &mute).contains(&"CopyStream:-an".into()), "audio keeps its sound");
         assert!(!args(&req(false, "gif"), &mute).contains(&"--remux-video".into()));
+    }
+
+    #[test]
+    fn duplicates_are_remembered_before_the_link() {
+        let s = Settings { skip_duplicates: true, ..Default::default() };
+        let a = args(&req(false, "mp4"), &s);
+        assert!(a.iter().position(|x| x == "--download-archive").unwrap() < a.len() - 3);
+        assert_eq!(a[a.len() - 2..], ["--", "--exec=evil"]);
+        assert!(!args(&req(false, "mp4"), &Settings::default()).contains(&"--download-archive".into()));
+    }
+
+    #[test]
+    fn galleries_stop_at_the_item_limit() {
+        let item = |i: u32| image::ImageItem { url: format!("https://a.b/{i}.jpg"), title: i.to_string(), ext: "jpg".into(), width: None, height: None };
+        let found = || image::ImageCollection { title: "t".into(), uploader: String::new(), items: (0..40).map(item).collect() };
+        assert_eq!(first_pictures(found(), 25).items.len(), 25);
+        assert_eq!(first_pictures(found(), 300).items.len(), 40);
+    }
+
+    /// The temp folder's video and thumbnail both follow "when file exists".
+    #[test]
+    fn delivering_takes_the_sidecar_files_along() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/deliver-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (temp, out) = (base.join("temp"), base.join("out"));
+        let download = |body: &str, mode: &str| {
+            fs::create_dir_all(&temp).unwrap();
+            for name in ["v.mp4", "v.jpg"] {
+                fs::write(temp.join(name), body).unwrap();
+            }
+            let file = deliver(&temp.join("v.mp4"), &out, mode).unwrap();
+            assert!(!temp.exists(), "{mode}");
+            file
+        };
+        let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+        assert_eq!(download("1", "replace"), out.join("v.mp4"));
+        assert_eq!(download("2", "skip"), out.join("v.mp4"));
+        assert_eq!((read("v.mp4"), read("v.jpg")), ("1".into(), "1".into()));
+        assert_eq!(download("3", "keep both"), out.join("v (2).mp4"));
+        assert_eq!((read("v (2).mp4"), read("v (2).jpg"), read("v.mp4")), ("3".into(), "3".into(), "1".into()));
+        assert_eq!(download("4", "replace"), out.join("v.mp4"));
+        assert_eq!((read("v.mp4"), read("v.jpg")), ("4".into(), "4".into()));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn plain_files_are_saved_as_they_are_unless_converting() {
+        use EngineKind::{Direct, Hls, YtDlp};
+        assert_eq!(adjusted(Direct, "https://a.b/clip.mp4?x=1", false, "mp4"), Direct);
+        assert_eq!(adjusted(Direct, "https://a.b/clip.mp4", true, "mp3"), YtDlp);
+        assert_eq!(adjusted(Direct, "https://a.b/song.FLAC#t", true, "mp3"), Direct);
+        assert_eq!(adjusted(Direct, "https://a.b/clip.mp4", false, "gif"), YtDlp);
+        assert_eq!(adjusted(Hls, "https://a.b/x.m3u8", true, "mp3"), Hls);
+    }
+
+    #[test]
+    fn extensions_come_from_links_and_whole_file_names() {
+        assert_eq!(extension("https://a.b/x/Photo.JPG?w=1#top"), "jpg");
+        assert_eq!(extension("/music/Song #1?.mp3"), "mp3");
+        assert_eq!(extension("https://a.b/watch?v=1.mp4"), "");
+    }
+
+    #[test]
+    fn stream_qualities_are_one_per_height() {
+        let v = |height, bandwidth, fps| hls::HlsVariant { height, bandwidth: Some(bandwidth), fps, url: String::new() };
+        let q = stream_qualities(vec![v(Some(480), 1, None), v(Some(1080), 5, Some(30.)), v(None, 9, None), v(Some(1080), 9, Some(60.))]);
+        assert_eq!(q, vec![(1080, Some(60.), None), (480, None, None)]);
+    }
+
+    /// Streams, pictures and files go through the native engines: stop, resume and finish work
+    /// the same way, and what the engines report is never raw.
+    #[test]
+    fn native_job_finishes_stops_and_rewords_errors() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let (status, body) = if first.contains("/missing") { ("404 Not Found", "") } else { ("200 OK", "0123456789") };
+                let body_sent = if first.starts_with("HEAD ") { "" } else { body };
+                let _ = write!(reader.get_mut(), "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body_sent}", body.len());
+            }
+        });
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/job-test-{}", std::process::id()));
+        let task = |name: &str| Task {
+            engine: EngineKind::Direct,
+            url: format!("{root}/{name}"),
+            audio: false,
+            height: None,
+            format: "mp4",
+            image_format: "original",
+            title_hint: None,
+            args: Vec::new(),
+            dir: base.join("out"),
+            temp: base.join("temp").join(name),
+            auth: RequestAuth::default(),
+            overwrite_mode: "replace",
+        };
+        let wait = |handle: &Handle| {
+            let worker = handle.lock().unwrap().worker.take().unwrap();
+            worker.join().unwrap();
+        };
+
+        let job = Shared::default();
+        wait(&start_job(task("file.bin"), &Settings::default(), job.clone(), None));
+        assert!(matches!(&job.lock().unwrap().state, State::Done(path) if fs::read(path).unwrap() == b"0123456789"));
+
+        // "when file exists" reaches the engine, and the row points at the right file
+        for (overwrite_mode, name) in [("skip", "file.bin"), ("keep both", "file (2).bin"), ("replace", "file.bin")] {
+            let job = Shared::default();
+            wait(&start_job(Task { overwrite_mode, ..task("file.bin") }, &Settings::default(), job.clone(), None));
+            assert!(matches!(&job.lock().unwrap().state, State::Done(path) if *path == base.join("out").join(name)), "{overwrite_mode}");
+        }
+
+        let job = Shared::default();
+        wait(&start_job(task("missing.bin"), &Settings::default(), job.clone(), None));
+        assert!(matches!(&job.lock().unwrap().state, State::Failed(error) if error == REFUSED));
+
+        let job = Shared::default();
+        let handle = start_job(task("again.bin"), &Settings::default(), job.clone(), None);
+        stop(&handle, &job);
+        // The next run waits for the stopped one, then finishes
+        let next = Shared::default();
+        wait(&start_job(task("again.bin"), &Settings::default(), next.clone(), Some(handle)));
+        assert!(matches!(next.lock().unwrap().state, State::Done(_)));
+        assert!(matches!(job.lock().unwrap().state, State::Stopped | State::Done(_)));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    /// The lookup's sign-in reaches the probe, the dialog's row and the download, retry included.
+    #[test]
+    fn sign_in_travels_from_lookup_to_download() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let mut reader = BufReader::new(stream);
+                let mut request = String::new();
+                while reader.read_line(&mut request).is_ok_and(|n| n > 2) {}
+                let status = if request.contains("authorization: Bearer test") { "200 OK" } else { "403 Forbidden" };
+                let body = if request.starts_with("HEAD ") { "" } else { "0123456789" };
+                let _ = write!(reader.get_mut(), "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: video/mp4\r\nContent-Length: 10\r\n\r\n{body}");
+            }
+        });
+        let url = format!("{root}/private.mp4");
+        let headers = [("Authorization".to_string(), "Bearer test".to_string())].into_iter().collect();
+        let auth = RequestAuth::for_domains(vec!["127.0.0.1".into()], headers, Vec::new());
+        let refused = direct_lookup_with_auth(&url, "ipv4", false, &RequestAuth::default());
+        assert!(matches!(refused, Err(error) if error == NEEDS_SIGN_IN));
+        let Ok(Fetched::DirectFile(file)) = direct_lookup_with_auth(&url, "ipv4", false, &auth) else { panic!("not a file") };
+
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/auth-test-{}", std::process::id()));
+        let task = Task {
+            engine: EngineKind::Direct,
+            url,
+            audio: false,
+            height: None,
+            format: "mp4",
+            image_format: "original",
+            title_hint: None,
+            args: Vec::new(),
+            dir: base.join("out"),
+            temp: base.join("temp"),
+            auth: file.auth,
+            overwrite_mode: "replace",
+        };
+        // Twice from the same task, as "try again" does
+        for _ in 0..2 {
+            let job = Shared::default();
+            let handle = start_job(task.clone(), &Settings::default(), job.clone(), None);
+            let worker = handle.lock().unwrap().worker.take().unwrap();
+            worker.join().unwrap();
+            assert!(matches!(&job.lock().unwrap().state, State::Done(path) if fs::read(path).unwrap() == b"0123456789"));
+        }
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn sign_in_goes_to_the_right_window() {
+        let manifest: connector::ConnectorManifest = serde_json::from_value(serde_json::json!({
+            "id": "demo", "name": "Demo", "domains": ["demo.test"], "match": ["https://demo.test/**"],
+            "login_url": "https://demo.test/login",
+        }))
+        .unwrap();
+        let connectors = [manifest];
+        let target = |url| target_among(&connectors, url);
+        let demo = target("https://demo.test/v/1").unwrap();
+        assert_eq!((demo.site_id.as_str(), demo.url.as_str(), demo.capture_media), ("demo", "https://demo.test/login", true));
+        assert_eq!(target("https://www.instagram.com/p/abc/"), Some(instagram_target()));
+        assert_eq!(target("https://instagram.com/someone"), Some(instagram_target()));
+        let other = target("https://video.example.com/watch?v=1").unwrap();
+        assert_eq!((other.domains, other.url.as_str()), (vec!["video.example.com".to_string()], "https://video.example.com/watch?v=1"));
+        assert_eq!(target("file:///etc/passwd"), None);
+        assert_eq!(target("not a link"), None);
+
+        let cookie = |name: &str| cookies::StoredCookie {
+            name: name.into(),
+            value: "1".into(),
+            domain: "instagram.com".into(),
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            expires: None,
+        };
+        assert!(!signed_in("demo", &[]));
+        assert!(signed_in("demo", &[cookie("anything")]));
+        assert!(!signed_in("instagram", &[cookie("csrftoken")]), "a visitor is not signed in");
+        assert!(signed_in("instagram", &[cookie("csrftoken"), cookie("sessionid")]));
     }
 
     #[test]
@@ -783,15 +1654,15 @@ fn real_download() {
     assert!(dir.join("Me at the zoo.mp4").exists() && dir.join("Me at the zoo.gif").exists());
     // Each download's temp folder is gone once its files moved over
     assert!(fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".t")));
-    let Ok(Fetched::Video(info)) = lookup("https://www.youtube.com/watch?v=jNQXAC9IVRw", "none") else { panic!("not a video") };
+    let Ok(Fetched::Video(info)) = lookup("https://www.youtube.com/watch?v=jNQXAC9IVRw", "none", false, "auto", 100) else { panic!("not a video") };
     assert!(info.qualities.iter().any(|q| q.0 == 240), "{:?}", info.qualities);
     assert!(info.thumb.is_some_and(|p| p.metadata().unwrap().len() > 1000));
-    let Ok(Fetched::Playlist(list)) = lookup("https://www.youtube.com/@jawed/videos", "none") else { panic!("not a playlist") };
+    let Ok(Fetched::Playlist(list)) = lookup("https://www.youtube.com/@jawed/videos", "none", false, "auto", 100) else { panic!("not a playlist") };
     assert!(list.entries.iter().any(|e| e.title == "Me at the zoo" && e.url.starts_with("https://")));
     assert!(thumbnail("../../etc", "file:///etc/passwd").is_none());
 
     // Download from the saved lookup vs. from the URL; same file, less time
-    let Ok(Fetched::Video(info)) = lookup("https://www.youtube.com/watch?v=jNQXAC9IVRw", "none") else { panic!("not a video") };
+    let Ok(Fetched::Video(info)) = lookup("https://www.youtube.com/watch?v=jNQXAC9IVRw", "none", false, "auto", 100) else { panic!("not a video") };
     let saved = info.info_json.expect("lookup saved its JSON");
     let mut took = Vec::new();
     for info_json in [None, Some(saved)] {
@@ -944,13 +1815,15 @@ mod properties {
         cases(3000, |rng| {
             let stderr: String = (0..rng.below(6))
                 .map(|_| {
-                    let name = *rng.pick(&["", "yt-dlp", "ffmpeg", "FFmpeg", "Deno", "ffprobe"]);
+                    let name = *rng.pick(&["", "yt-dlp", "ffmpeg", "FFmpeg", "Deno", "ffprobe", "gallery-dl", "Gallery-DL"]);
                     format!("{}{}{name}{}\n", rng.pick(&["", "ERROR: ", "ERROR: [x] a1: "]), rng.string(40), rng.string(10))
                 })
                 .collect();
-            let shown = friendly(&stderr).to_lowercase();
-            assert!(!shown.trim().is_empty());
-            assert!(!["yt-dlp", "ffmpeg", "ffprobe", "deno"].iter().any(|n| shown.contains(n)), "{shown}");
+            for shown in [friendly(&stderr), friendly_native(&stderr)] {
+                let shown = shown.to_lowercase();
+                assert!(!shown.trim().is_empty());
+                assert!(!["yt-dlp", "ffmpeg", "ffprobe", "deno", "gallery-dl"].iter().any(|n| shown.contains(n)), "{shown}");
+            }
         });
     }
 

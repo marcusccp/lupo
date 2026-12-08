@@ -1,25 +1,45 @@
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Selectable as _, Theme, ThemeMode,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, Theme,
     button::{Button, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     switch::Switch,
 };
 use gpui_kit::{
-    App, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
     StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
-    Lupo,
+    Lupo, Mark,
+    download::{self, SignInTarget},
+    engine::{CancelFlag, browser, connector, cookies},
     i18n::{self, LANGUAGES, t},
+    themes::{self, THEMES},
 };
+
+/// One row of Settings → advanced → connectors. Read from disk by `refresh_sites`, not on every paint.
+pub struct Site {
+    id: String,
+    name: String,
+    domains: String,
+    /// `None`: no sign-in page, or no browser that can open one
+    login: Option<SignInTarget>,
+    signed_in: bool,
+}
 
 /// Same choices as the web app's settings, so both send the same options to yt-dlp.
 #[derive(Debug, PartialEq)]
 pub struct Settings {
     pub theme: &'static str,
+    /// How much of the background image shows, see `veil`
+    pub background_dim: &'static str,
     pub filename: &'static str,
+    /// "when file exists", see `engine::deliver_file`
+    pub overwrite_mode: &'static str,
+    /// The most pictures read from one gallery link
+    pub gallery_limit: &'static str,
+    pub show_speed_graph: bool,
     pub codec: &'static str,
     pub mute_video: bool,
     pub subtitles: &'static str,
@@ -42,13 +62,21 @@ pub struct Settings {
     pub write_thumbnail: bool,
     pub update_ytdlp: bool,
     pub language: &'static str,
+    /// Don't download what was downloaded before
+    pub skip_duplicates: bool,
+    /// Keep one copy on disk of files with the same content
+    pub deduplicate_files: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "auto",
+            background_dim: "subtle",
             filename: "title",
+            overwrite_mode: "replace",
+            gallery_limit: "100",
+            show_speed_graph: true,
             codec: "h264",
             mute_video: false,
             subtitles: "none",
@@ -71,13 +99,20 @@ impl Default for Settings {
             write_thumbnail: false,
             update_ytdlp: true,
             language: "english",
+            skip_duplicates: false,
+            deduplicate_files: false,
         }
     }
 }
 
 const SECTIONS: [&str; 4] = ["general", "downloads", "metadata", "advanced"];
-const THEMES: [&str; 3] = ["auto", "light", "dark"];
+
+const BG_DIMS: [&str; 4] = ["subtle", "medium", "strong", "clear"];
+/// What a background image can be
+const PICTURES: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 const FILENAMES: [&str; 4] = ["title", "uploader - title", "date - title", "title [id]"];
+const OVERWRITES: [&str; 3] = ["replace", "keep both", "skip"];
+const GALLERY_LIMITS: [&str; 4] = ["25", "50", "100", "300"];
 const AFTER: [&str; 2] = ["nothing", "show in folder"];
 const LIMITS: [&str; 5] = ["no limit", "1 MB/s", "5 MB/s", "10 MB/s", "50 MB/s"];
 const FRAGMENTS: [&str; 4] = ["1", "4", "8", "16"];
@@ -96,6 +131,28 @@ const SUBTITLE_CODES: [&str; 16] = [
     "none", "all", "en", "vi", "es", "fr", "de", "pt", "ru", "ja", "ko", "zh", "id", "th", "hi", "ar",
 ];
 const BROWSERS: [&str; 6] = ["none", "chrome", "safari", "firefox", "edge", "brave"];
+
+/// Opacity of the theme's background laid over the picture. Light themes need a little more
+/// for dark text to stay readable.
+pub fn veil(dim: &str, dark: bool) -> f32 {
+    let (in_dark, in_light) = match dim {
+        "medium" => (0.86, 0.89),
+        "strong" => (0.78, 0.82),
+        "clear" => (0.68, 0.72),
+        _ => (0.92, 0.94),
+    };
+    if dark { in_dark } else { in_light }
+}
+
+fn is_picture(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| PICTURES.iter().any(|p| e.eq_ignore_ascii_case(p)))
+}
+
+/// A path as one settings line: a line break would split it and could set other keys.
+fn one_line(path: &std::path::Path) -> String {
+    let path = path.to_string_lossy();
+    if path.contains(['\n', '\r']) { String::new() } else { path.into_owned() }
+}
 
 pub fn subtitle_code(name: &str) -> &'static str {
     SUBTITLES.iter().position(|s| *s == name).map_or("none", |i| SUBTITLE_CODES[i])
@@ -139,7 +196,11 @@ impl Settings {
         let d = Self::default();
         Self {
             theme: pick(saved, "theme", &THEMES, d.theme),
+            background_dim: pick(saved, "background_dim", &BG_DIMS, d.background_dim),
             filename: pick(saved, "filename", &FILENAMES, d.filename),
+            overwrite_mode: pick(saved, "overwrite_mode", &OVERWRITES, d.overwrite_mode),
+            gallery_limit: pick(saved, "gallery_limit", &GALLERY_LIMITS, d.gallery_limit),
+            show_speed_graph: flag(saved, "show_speed_graph", d.show_speed_graph),
             codec: pick(saved, "codec", &CODECS, d.codec),
             mute_video: flag(saved, "mute_video", d.mute_video),
             subtitles: pick(saved, "subtitles", &SUBTITLES, d.subtitles),
@@ -162,20 +223,28 @@ impl Settings {
             write_thumbnail: flag(saved, "write_thumbnail", d.write_thumbnail),
             update_ytdlp: flag(saved, "update_ytdlp", d.update_ytdlp),
             language: pick(saved, "language", &LANGUAGES, d.language),
+            skip_duplicates: flag(saved, "skip_duplicates", d.skip_duplicates),
+            deduplicate_files: flag(saved, "deduplicate_files", d.deduplicate_files),
         }
     }
 }
 
 impl Settings {
+    pub fn gallery_items(&self) -> usize {
+        self.gallery_limit.parse().unwrap_or(100)
+    }
+
     /// The `key=value` lines `from_saved` reads back.
     fn text(&self) -> String {
         let s = self;
         format!(
-            "theme={}\nfilename={}\ncodec={}\nmute_video={}\nsubtitles={}\nsponsorblock={}\naudio_bitrate={}\nloudnorm={}\nembed_metadata={}\nembed_thumbnail={}\nembed_chapters={}\nsimultaneous={}\nkeep_awake={}\ncookies_from={}\nnotify={}\nafter_download={}\nplaylist_folder={}\nspeed_limit={}\nfragments={}\nip_version={}\nfile_date={}\nwrite_thumbnail={}\nupdate_ytdlp={}\nlanguage={}\n",
+            "theme={}\nfilename={}\ncodec={}\nmute_video={}\nsubtitles={}\nsponsorblock={}\naudio_bitrate={}\nloudnorm={}\nembed_metadata={}\nembed_thumbnail={}\nembed_chapters={}\nsimultaneous={}\nkeep_awake={}\ncookies_from={}\nnotify={}\nafter_download={}\nplaylist_folder={}\nspeed_limit={}\nfragments={}\nip_version={}\nfile_date={}\nwrite_thumbnail={}\nupdate_ytdlp={}\nlanguage={}\nskip_duplicates={}\ndeduplicate_files={}\nbackground_dim={}\noverwrite_mode={}\ngallery_limit={}\nshow_speed_graph={}\n",
             s.theme, s.filename, s.codec, s.mute_video, s.subtitles, s.sponsorblock, s.audio_bitrate, s.loudnorm,
             s.embed_metadata, s.embed_thumbnail, s.embed_chapters, s.simultaneous, s.keep_awake,
             s.cookies_from, s.notify, s.after_download, s.playlist_folder, s.speed_limit, s.fragments,
             s.ip_version, s.file_date, s.write_thumbnail, s.update_ytdlp, s.language,
+            s.skip_duplicates, s.deduplicate_files, s.background_dim,
+            s.overwrite_mode, s.gallery_limit, s.show_speed_graph,
         )
     }
 }
@@ -187,17 +256,18 @@ fn parse(text: &str) -> Saved {
 impl Lupo {
     /// Writes the settings and the toolbar choices; called after every change.
     pub fn save(&self) {
-        // A folder name with a line break would split its line and could set other keys
-        let save_to = self.save_to.to_string_lossy();
-        let save_to = if save_to.contains(['\n', '\r']) { "".into() } else { save_to };
+        let save_to = one_line(&self.save_to);
+        let background = self.background_image.as_deref().map(one_line).unwrap_or_default();
         let text = format!(
-            "{}one_click={}\nkind={}\nquality={}\nvideo_format={}\naudio_format={}\nsave_to={save_to}\n",
+            "{}one_click={}\nkind={}\nquality={}\nvideo_format={}\naudio_format={}\nimage_format={}\ntoured={}\nsave_to={save_to}\nbackground_image={background}\n",
             self.settings.text(),
             self.one_click,
             self.kind.label(),
             self.quality,
             self.video_format,
             self.audio_format,
+            self.image_format,
+            self.toured,
         );
         if let Some(path) = settings_path() {
             if let Some(dir) = path.parent() {
@@ -230,12 +300,10 @@ pub fn style_theme(cx: &mut App) {
 }
 
 pub fn apply_theme(choice: &str, window: &mut Window, cx: &mut App) {
-    match choice {
-        "light" => Theme::change(ThemeMode::Light, Some(window), cx),
-        "dark" => Theme::change(ThemeMode::Dark, Some(window), cx),
-        _ => Theme::sync_system_appearance(Some(window), cx),
-    }
+    themes::apply(choice, window, cx);
     style_theme(cx);
+    // After the fonts and corners, so the scrollbars take them too
+    Theme::sync_base(cx);
     window.refresh();
 }
 
@@ -309,8 +377,250 @@ impl Lupo {
         self.search.update(cx, |search, cx| search.set_placeholder(t("search"), window, cx));
     }
 
+    /// Rereads the connectors folder and who is signed in.
+    pub(crate) fn refresh_sites(&mut self) {
+        let browser = browser::find_chromium().is_some();
+        let mut sites: Vec<Site> = download::loaded_connectors()
+            .into_iter()
+            .map(|c| Site {
+                signed_in: cookies::has_site_cookies(&c.id),
+                domains: c.domains.join(", "),
+                login: c.login_url.filter(|_| browser).map(|url| SignInTarget {
+                    site_id: c.id.clone(),
+                    url,
+                    domains: c.domains,
+                    capture_media: false,
+                }),
+                name: c.name,
+                id: c.id,
+            })
+            .collect();
+        if browser && !sites.iter().any(|site| site.id == "instagram") {
+            sites.push(Site {
+                id: "instagram".into(),
+                name: "instagram".into(),
+                domains: "instagram.com".into(),
+                signed_in: cookies::has_site_cookies("instagram"),
+                login: Some(download::instagram_target()),
+            });
+        }
+        self.sites = sites;
+    }
+
+    /// Opens the site's sign-in page; closing that window keeps the cookies.
+    fn sign_in_site(&mut self, target: SignInTarget, name: String, cx: &mut Context<Self>) {
+        let cancel = CancelFlag::default();
+        self.site_sign_in = Some((target.site_id.clone(), cancel.clone()));
+        let flag = cancel.clone();
+        let work = cx.background_executor().spawn(async move {
+            let capture = browser::sign_in_and_capture(&target.url, &target.domains, target.capture_media, flag.clone())?;
+            Ok::<_, String>(!flag.is_cancelled() && download::save_session(&target.site_id, &capture.cookies))
+        });
+        cx.spawn(async move |this, cx| {
+            let saved = work.await;
+            this.update(cx, |this, cx| {
+                this.site_sign_in = None;
+                this.refresh_sites();
+                if !cancel.is_cancelled() {
+                    match saved {
+                        Ok(true) => this.notify(false, Mark::Done, t("signed in"), name),
+                        Ok(false) => this.notify(false, Mark::Info, t("no sign-in was saved"), name),
+                        Err(error) => {
+                            eprintln!("sign-in: {error}");
+                            this.notify(false, Mark::Error, t("couldn't sign in"), name);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn choose_background(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("choose background").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut files))) = picked.await
+                && let Some(file) = files.pop()
+            {
+                this.update(cx, |this, cx| {
+                    if is_picture(&file) {
+                        this.background_image = Some(file);
+                        this.save();
+                    } else {
+                        this.notify(false, Mark::Warning, t("that file isn't a supported picture"), "");
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn background_field(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let name = self.background_image.as_ref().and_then(|p| p.file_name()).map_or_else(|| t("none").to_string(), |n| n.to_string_lossy().into_owned());
+        let set = self.background_image.is_some();
+        let row = div()
+            .flex()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .truncate()
+                    .child(name),
+            )
+            .child(Button::new("background-choose").outline().icon(Lucide::Image).label(t("choose")).on_click(cx.listener(|this, _, _, cx| this.choose_background(cx))))
+            .when(set, |row| {
+                row.child(Button::new("background-remove").ghost().label(t("remove image")).on_click(cx.listener(|this, _, _, cx| {
+                    this.background_image = None;
+                    this.save();
+                    cx.notify();
+                })))
+            });
+        let view = cx.entity().downgrade();
+        let control = div().w_full().flex().flex_col().items_start().gap_2().child(row.w_full()).when(set, |col| {
+            col.child(select("background-dim", &BG_DIMS, self.settings.background_dim, view, |this, v, _, _| this.settings.background_dim = v))
+        });
+        field(t("background image"), t("shown behind the app. pick how much of it shows through."), control, cx)
+    }
+
+    fn connectors_field(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let rows = self.sites.iter().enumerate().map(|(ix, site)| {
+            let waiting = self.site_sign_in.as_ref().is_some_and(|(id, _)| *id == site.id);
+            let detail = if waiting { t("close the browser window once you're signed in.").to_string() } else { site.domains.clone() };
+            let id = site.id.clone();
+            let button = if waiting {
+                Some(Button::new(("site", ix)).outline().small().label(t("cancel")).on_click(cx.listener(|this, _, _, cx| {
+                    if let Some((_, cancel)) = &this.site_sign_in {
+                        cancel.cancel();
+                    }
+                    cx.notify();
+                })))
+            } else if site.signed_in {
+                Some(Button::new(("site", ix)).ghost().small().label(t("sign out")).on_click(cx.listener(move |this, _, _, cx| {
+                    if cookies::clear_site_cookies(&id).is_err() {
+                        this.notify(false, Mark::Error, t("couldn't sign out"), id.clone());
+                    }
+                    this.refresh_sites();
+                    cx.notify();
+                })))
+            } else {
+                site.login.clone().map(|target| {
+                    let name = site.name.clone();
+                    Button::new(("site", ix))
+                        .outline()
+                        .small()
+                        .label(t("sign in"))
+                        // One sign-in window at a time: they share a browser profile
+                        .disabled(self.site_sign_in.is_some())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sign_in_site(target.clone(), name.clone(), cx);
+                            cx.notify();
+                        }))
+                })
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().truncate().child(site.name.clone()))
+                        .child(div().text_xs().text_color(theme.muted_foreground).when(!waiting, |d| d.truncate()).child(detail)),
+                )
+                .when(site.signed_in, |row| row.child(div().text_xs().text_color(theme.muted_foreground).child(t("signed in"))))
+                .children(button)
+        });
+        let rows: Vec<_> = rows.collect();
+        let control = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .children(rows)
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(Button::new("connectors").outline().icon(Lucide::FolderOpen).label(t("open folder")).on_click(cx.listener(|this, _, _, cx| {
+                        match connector::connectors_dir().filter(|dir| std::fs::create_dir_all(dir).is_ok()) {
+                            Some(dir) => crate::open(&dir),
+                            None => this.notify(false, Mark::Error, t("couldn't open the folder"), ""),
+                        }
+                        cx.notify();
+                    })))
+                    .child(Button::new("connectors-refresh").ghost().icon(Lucide::RefreshCw).label(t("refresh")).on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_sites();
+                        cx.notify();
+                    }))),
+            );
+        field(t("connectors"), t("add a .json file here to teach lupo another site. only add files you trust."), control, cx)
+    }
+
+    /// What the chosen "file name" looks like, and the folder it lands in.
+    fn filename_preview(&self, cx: &App) -> Div {
+        const TITLE: &str = "Never Gonna Give You Up";
+        let theme = cx.theme();
+        // Plain muted text on `secondary` is only 3.8:1 in the light theme
+        let quiet = theme.muted_foreground.blend(theme.foreground.opacity(0.3));
+        let muted = |text: &'static str| div().flex_shrink_0().text_color(quiet).child(text);
+        let name = || div().min_w_0().truncate().font_weight(FontWeight::BOLD).child(TITLE);
+        let pill = |text: &'static str| {
+            div().flex_shrink_0().px_1p5().text_xs().rounded(theme.radius).border_1().border_color(theme.border).bg(theme.background).child(text)
+        };
+        let parts = div().flex().items_center().min_w_0().text_sm();
+        let parts = match self.settings.filename {
+            "uploader - title" => parts.child(pill("Rick Astley")).child(muted(" - ")).child(name()),
+            "date - title" => parts.child(pill("2009-10-25")).child(muted(" - ")).child(name()),
+            "title [id]" => parts.child(name()).child(pill("[dQw4w9WgXcQ]").ml_1p5()),
+            _ => parts.child(name()),
+        };
+        div()
+            .w_full()
+            .px_3()
+            .py_2p5()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(Icon::new(Lucide::FilePlay).small().text_color(quiet))
+                    .child(parts.child(muted(".mp4"))),
+            )
+            .child(div().text_xs().text_color(quiet).truncate().child(format!("{}/", self.folder_name())))
+    }
+
     fn section_columns(&self, cx: &mut Context<Self>) -> (Div, Div) {
         let view = cx.entity().downgrade();
+        // Built first: they need the context to themselves
+        let background = (self.section == 0).then(|| self.background_field(cx));
+        let connectors = (self.section == 3).then(|| self.connectors_field(cx));
         let s = &self.settings;
         match self.section {
             0 => (
@@ -333,6 +643,7 @@ impl Lupo {
                         }),
                         cx,
                     ))
+                    .children(background)
                     // Left: the app and where files go. Right: how they are named and what happens after
                     .child(field(
                         t("download folder"),
@@ -373,11 +684,21 @@ impl Lupo {
                 column()
                     .child(field(
                         t("file name"),
-                        &format!(
-                            "{}: Never Gonna Give You Up.mp4\n{}: Rick Astley - Never Gonna Give You Up.mp4\n{}: 2009-10-25 - Never Gonna Give You Up.mp4\n{}: Never Gonna Give You Up [dQw4w9WgXcQ].mp4",
-                            t("title"), t("uploader - title"), t("date - title"), t("title [id]"),
-                        ),
-                        select("filename", &FILENAMES, s.filename, view.clone(), |this, v, _, _| this.settings.filename = v),
+                        "",
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap_2()
+                            .child(select("filename", &FILENAMES, s.filename, view.clone(), |this, v, _, _| this.settings.filename = v))
+                            .child(self.filename_preview(cx)),
+                        cx,
+                    ))
+                    .child(field(
+                        t("when file exists"),
+                        t("what happens when the folder already has a file with the same name."),
+                        select("overwrite", &OVERWRITES, s.overwrite_mode, view.clone(), |this, v, _, _| this.settings.overwrite_mode = v),
                         cx,
                     ))
                     .child(field(
@@ -386,7 +707,8 @@ impl Lupo {
                         select("after", &AFTER, s.after_download, view.clone(), |this, v, _, _| this.settings.after_download = v),
                         cx,
                     ))
-                    .child(toggle("notify", t("notify me when a download finishes"), s.notify, view, |this, on| this.settings.notify = on)),
+                    .child(toggle("notify", t("notify me when a download finishes"), s.notify, view.clone(), |this, on| this.settings.notify = on))
+                    .child(toggle("speed-graph", t("show the speed graph while downloading"), s.show_speed_graph, view, |this, on| this.settings.show_speed_graph = on)),
             ),
             1 => (
                 column()
@@ -406,6 +728,12 @@ impl Lupo {
                         t("subtitles"),
                         t("embeds the uploader's subtitles in this language, if the video has them."),
                         select("subtitles", &SUBTITLES, s.subtitles, view.clone(), |this, v, _, _| this.settings.subtitles = v),
+                        cx,
+                    ))
+                    .child(field(
+                        t("max gallery items"),
+                        t("the most pictures lupo reads from one gallery link."),
+                        select("gallery-limit", &GALLERY_LIMITS, s.gallery_limit, view.clone(), |this, v, _, _| this.settings.gallery_limit = v),
                         cx,
                     )),
                 column()
@@ -474,6 +802,17 @@ impl Lupo {
                         t("per download. leaves room for everything else on your connection."),
                         select("speed", &LIMITS, s.speed_limit, view.clone(), |this, v, _, _| this.settings.speed_limit = v),
                         cx,
+                    ))
+                    .child(field(
+                        t("duplicates"),
+                        t("skipping remembers each link you download. saving space keeps one copy on disk of identical files, so editing one changes them all."),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(toggle("skip-duplicates", t("skip links already downloaded"), s.skip_duplicates, view.clone(), |this, on| this.settings.skip_duplicates = on))
+                            .child(toggle("dedup", t("save space on identical files"), s.deduplicate_files, view.clone(), |this, on| this.settings.deduplicate_files = on)),
+                        cx,
                     )),
                 column()
                     .child(field(
@@ -501,7 +840,8 @@ impl Lupo {
                             })
                             .child(toggle("update", t("update lupo and its dependencies on start"), s.update_ytdlp, view, |this, on| this.settings.update_ytdlp = on)),
                         cx,
-                    )),
+                    ))
+                    .children(connectors),
             ),
         }
     }
@@ -536,6 +876,7 @@ impl Lupo {
                     .label(t("reset to default"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.settings = Settings::default();
+                        this.background_image = None;
                         apply_theme(this.settings.theme, window, cx);
                         this.apply_language(window, cx);
                         this.save();
@@ -568,8 +909,19 @@ impl Lupo {
             .border_color(theme.border)
             .text_xs()
             .text_color(theme.muted_foreground)
+            .items_center()
             .child(t("changes save automatically"))
-            .child(concat!("lupo v", env!("CARGO_PKG_VERSION")));
+            .child(
+                Button::new("changelog")
+                    .ghost()
+                    .xsmall()
+                    .label(concat!("lupo v", env!("CARGO_PKG_VERSION")))
+                    .tooltip(t("what's new?"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_changelog = true;
+                        cx.notify();
+                    })),
+            );
         div().size_full().flex().flex_col().child(options).child(footer)
     }
 }
@@ -601,13 +953,19 @@ pub(crate) const CHOICES: &[(&str, Option<&[&str]>)] = &[
     ("write_thumbnail", None),
     ("update_ytdlp", None),
     ("language", Some(&LANGUAGES)),
+    ("skip_duplicates", None),
+    ("deduplicate_files", None),
+    ("background_dim", Some(&BG_DIMS)),
+    ("overwrite_mode", Some(&OVERWRITES)),
+    ("gallery_limit", Some(&GALLERY_LIMITS)),
+    ("show_speed_graph", None),
 ];
 
 /// The setting values shown through `t`, for the translation test.
 #[cfg(test)]
 pub(crate) fn translated_choices() -> Vec<&'static str> {
     let words = ["no limit", "none", "all", "auto"];
-    THEMES.into_iter().chain(FILENAMES).chain(AFTER).chain(DATES).chain(SPONSOR).chain(SECTIONS).chain(words).collect()
+    THEMES.into_iter().chain(FILENAMES).chain(AFTER).chain(DATES).chain(SPONSOR).chain(SECTIONS).chain(BG_DIMS).chain(OVERWRITES).chain(words).collect()
 }
 
 /// Any valid combination of settings.
@@ -660,6 +1018,20 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn background_pictures() {
+        use std::path::Path;
+        assert!(is_picture(Path::new("/a/Wall.JPeG")) && is_picture(Path::new("b.webp")));
+        assert!(!is_picture(Path::new("/a/clip.mp4")) && !is_picture(Path::new("/a/png")));
+        assert_eq!(one_line(Path::new("/a=b/w.png")), "/a=b/w.png");
+        assert_eq!(one_line(Path::new("/a\ntheme=dark.png")), "");
+        // Each step shows more of the picture, and none hides it or the veil entirely
+        for dark in [true, false] {
+            let veils = BG_DIMS.map(|dim| veil(dim, dark));
+            assert!(veils.windows(2).all(|w| w[0] > w[1]) && veils[0] < 1. && veils[3] > 0.);
+        }
     }
 
     #[test]

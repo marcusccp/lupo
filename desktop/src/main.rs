@@ -18,25 +18,30 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod changelog;
 #[cfg(test)]
 mod check;
 mod dialog;
 mod download;
+mod engine;
 mod i18n;
 mod settings;
+mod themes;
 mod tools;
+mod tour;
 mod update;
 
 use download::{Handle, Shared, State};
+use engine::EngineKind;
 use i18n::{t, tf};
 
-gpui_kit::actions!(lupo, [PasteLink]);
+gpui_kit::actions!(lupo, [PasteLink, Dismiss, TourNext, TourBack]);
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, TitlebarOptions, WeakEntity, Window, WindowBounds,
     ObjectFit, StyledImage as _, WindowControlArea, WindowDecorations, WindowOptions, div, img,
-    black, prelude::FluentBuilder as _, px, relative, size,
+    black, prelude::FluentBuilder as _, px, relative, size, svg,
 };
 
 fn main() {
@@ -55,7 +60,13 @@ fn main() {
             Theme::sync_system_appearance(None, cx);
             settings::style_theme(cx);
             // Cmd/Ctrl+V anywhere but a text field does what "paste link" does
-            cx.bind_keys([KeyBinding::new(if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" }, PasteLink, Some("Lupo"))]);
+            cx.bind_keys([
+                KeyBinding::new(if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" }, PasteLink, Some("Lupo")),
+                KeyBinding::new("escape", Dismiss, Some("Lupo")),
+                KeyBinding::new("enter", TourNext, Some("Lupo")),
+                KeyBinding::new("right", TourNext, Some("Lupo")),
+                KeyBinding::new("left", TourBack, Some("Lupo")),
+            ]);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -85,10 +96,16 @@ const FONTS: [&[u8]; 3] = [
     include_bytes!("../assets/fonts/IBMPlexMono-SemiBold.ttf"),
 ];
 
-#[derive(Clone, Copy, PartialEq)]
+/// The resting corgi of the empty list; drawn as a shape in the theme's muted colour.
+const EMPTY_CORGI: &[u8] = include_bytes!("../assets/empty-corgi.svg");
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Video,
     Audio,
+    Image,
+    /// A plain file from a direct link; never a toolbar choice
+    File,
 }
 
 impl Kind {
@@ -96,6 +113,26 @@ impl Kind {
         match self {
             Kind::Video => "video",
             Kind::Audio => "audio",
+            Kind::Image => "image",
+            Kind::File => "file",
+        }
+    }
+
+    fn from_label(label: &str) -> Self {
+        match label {
+            "audio" => Kind::Audio,
+            "image" => Kind::Image,
+            _ => Kind::Video,
+        }
+    }
+
+    /// What a plain file is, going by its name.
+    fn of_file(name: &str) -> Self {
+        match download::extension(name).as_str() {
+            _ if download::is_audio_file(name) => Kind::Audio,
+            "mp4" | "mkv" | "webm" | "mov" => Kind::Video,
+            "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "svg" | "avif" => Kind::Image,
+            _ => Kind::File,
         }
     }
 }
@@ -106,7 +143,8 @@ enum Page {
     Settings,
 }
 
-const KINDS: [&str; 2] = ["video", "audio"];
+const KINDS: [&str; 3] = ["video", "audio", "image"];
+const IMAGE_FORMATS: [&str; 4] = ["original", "png", "jpg", "webp"];
 const QUALITIES: [&str; 8] = ["best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "240p"];
 // "gif" is a silent 480 px clip; "srt" is the subtitles alone
 const VIDEO_FORMATS: [&str; 5] = ["mp4", "webm", "mkv", "gif", "srt"];
@@ -117,13 +155,13 @@ const AUDIO_FORMATS: [&str; 10] = ["mp3", "m4a", "opus", "ogg", "flac", "alac", 
 fn lossless(format: &str) -> bool {
     matches!(format, "flac" | "alac" | "wav" | "aiff" | "wavpack")
 }
-const TABS: [&str; 4] = ["all", "video", "audio", "playlists"];
+const TABS: [&str; 5] = ["all", "video", "audio", "images", "playlists"];
 const SORTS: [&str; 4] = ["newest", "oldest", "title", "size"];
 
 /// Values and labels shown through `t`, for the translation test.
 #[cfg(test)]
 pub(crate) fn translated_choices() -> Vec<&'static str> {
-    let labels = ["download", "quality", "format", "sort", "best", "original", "lossless", "subtitles", "setting up lupo", "updating lupo", "updating dependencies"];
+    let labels = ["download", "quality", "format", "sort", "best", "original", "lossless", "subtitles", "file", "setting up lupo", "updating lupo", "updating dependencies"];
     KINDS.into_iter().chain(TABS).chain(SORTS).chain(labels).collect()
 }
 
@@ -154,29 +192,40 @@ fn height(quality: &str) -> Option<u32> {
 struct Item {
     /// Stays the same while rows are added and removed, unlike the index
     id: u64,
-    /// `args` without the saved lookup, for a retry: the lookup's video links expire
+    /// `task.args` without the saved lookup, for a retry: the lookup's video links expire
     url_args: Vec<String>,
-    url: String,
     kind: Kind,
     /// "1080p", "best", "192 kbps"... shown in the row
     quality: String,
     ext: &'static str,
     /// Name of the playlist this came from
     playlist: Option<SharedString>,
-    args: Vec<String>,
-    /// Where the file goes, and this download's own folder for its partial files
-    dir: PathBuf,
-    temp: PathBuf,
+    /// The link, the engine, where the file goes and this download's own folder for partial files
+    task: download::Task,
     job: Shared,
     child: Option<Handle>,
+    /// The last run of this row, which may still be letting go of the temp folder
+    previous: Option<Handle>,
     /// The finished toast was shown
     reported: bool,
 }
 
 impl Item {
     fn finished(&self) -> bool {
-        matches!(self.job.lock().unwrap().state, State::Done(_) | State::Failed(_) | State::Stopped | State::Paused)
+        matches!(self.job.lock().unwrap().state, State::Done(_) | State::Failed(_) | State::Stopped | State::Paused | State::Skipped)
     }
+}
+
+/// What a new row knows beyond its link and the toolbar's choices.
+#[derive(Default)]
+struct Extra {
+    thumb: Option<PathBuf>,
+    info_json: Option<PathBuf>,
+    /// `None`: decided from the link
+    engine: Option<EngineKind>,
+    title: Option<String>,
+    /// The lookup's sign-in, kept in the row's task for the download and every retry
+    auth: engine::RequestAuth,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -204,7 +253,19 @@ pub struct Lupo {
     quality: &'static str,
     video_format: &'static str,
     audio_format: &'static str,
+    image_format: &'static str,
+    show_changelog: bool,
+    /// The product tour's current step; `None` while it isn't running
+    tour_step: Option<usize>,
+    /// The tour was finished or skipped once
+    toured: bool,
     save_to: PathBuf,
+    /// Drawn behind the app, under a veil set by `Settings::background_dim`
+    background_image: Option<PathBuf>,
+    /// Settings → advanced: connectors and Instagram, see `refresh_sites`
+    sites: Vec<settings::Site>,
+    /// The site whose sign-in window is open from Settings
+    site_sign_in: Option<(String, engine::CancelFlag)>,
     tab: usize,
     items: Vec<Item>,
     settings: settings::Settings,
@@ -258,8 +319,11 @@ impl Lupo {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let this = Self {
+        let mut this = Self {
             focus,
+            background_image: saved.get("background_image").map(PathBuf::from).filter(|p| p.is_file()),
+            sites: Vec::new(),
+            site_sign_in: None,
             setup: tools::Report::default(),
             notes: Vec::new(),
             next_id: 0,
@@ -268,7 +332,11 @@ impl Lupo {
             sort: "newest",
             speeds: Vec::new(),
             one_click: saved.get("one_click").is_some_and(|v| v == "true"),
-            kind: if pick("kind", &KINDS, "video") == "audio" { Kind::Audio } else { Kind::Video },
+            kind: Kind::from_label(pick("kind", &KINDS, "video")),
+            image_format: pick("image_format", &IMAGE_FORMATS, "original"),
+            show_changelog: false,
+            tour_step: None,
+            toured: saved.get("toured").is_some_and(|v| v == "true"),
             quality: pick("quality", &QUALITIES, "1080p"),
             video_format: pick("video_format", &VIDEO_FORMATS, "mp4"),
             audio_format: pick("audio_format", &AUDIO_FORMATS, "mp3"),
@@ -281,6 +349,7 @@ impl Lupo {
             pending: None,
             ytdlp_ready: false,
         };
+        this.refresh_sites();
         update::clean_up();
         let check = this.settings.update_ytdlp && std::env::var_os("LUPO_NO_UPDATE").is_none();
         let report = this.setup.clone();
@@ -311,9 +380,7 @@ impl Lupo {
         .detach();
         #[cfg(target_os = "macos")]
         window.set_native_titlebar_visibility(false);
-        if this.settings.theme != "auto" {
-            settings::apply_theme(this.settings.theme, window, cx);
-        }
+        settings::apply_theme(this.settings.theme, window, cx);
         // Copies download progress from the worker threads into the view
         cx.spawn_in(window, async move |this: WeakEntity<Lupo>, cx| {
             loop {
@@ -331,11 +398,12 @@ impl Lupo {
         self.items.iter().enumerate().filter(move |(_, item)| match self.tab {
             1 => item.kind == Kind::Video,
             2 => item.kind == Kind::Audio,
-            3 => item.playlist.is_some(),
+            3 => item.kind == Kind::Image,
+            4 => item.playlist.is_some(),
             _ => true,
         } && (self.query.is_empty() || {
             let title = item.job.lock().unwrap().title.to_lowercase();
-            title.contains(&self.query) || item.url.to_lowercase().contains(&self.query)
+            title.contains(&self.query) || item.task.url.to_lowercase().contains(&self.query)
         }))
     }
 
@@ -354,7 +422,15 @@ impl Lupo {
             }
             item.reported = true;
             let job = item.job.lock().unwrap();
-            let title = if job.title.is_empty() { item.url.clone() } else { job.title.clone() };
+            // A link can turn out to hold a picture after the row was added
+            if job.photo {
+                item.kind = Kind::Image;
+            } else if item.kind == Kind::Image
+                && let State::Done(path) = &job.state
+            {
+                item.kind = Kind::of_file(&path.to_string_lossy());
+            }
+            let title = if job.title.is_empty() { item.task.url.clone() } else { job.title.clone() };
             if let (State::Done(path), "show in folder") = (&job.state, self.settings.after_download) {
                 reveal(path);
             }
@@ -362,6 +438,7 @@ impl Lupo {
             match &job.state {
                 State::Done(_) if self.settings.notify => news.push((Mark::Done, t("downloaded").to_string(), title)),
                 State::Failed(err) => news.push((Mark::Error, title, t(err).to_string())),
+                State::Skipped => news.push((Mark::Info, t("already downloaded").to_string(), title)),
                 _ => {}
             }
         }
@@ -410,35 +487,35 @@ impl Lupo {
             return;
         }
         let limit: usize = self.settings.simultaneous.parse().unwrap_or(2);
-        let mut running = self.items.iter().filter(|i| i.child.is_some() && !i.finished()).count();
-        for item in self.items.iter_mut().filter(|i| i.child.is_none()) {
-            if running >= limit {
-                break;
-            }
-            item.child = Some(download::start(item.args.clone(), item.ext, item.dir.clone(), item.job.clone(), self.settings.keep_awake));
-            running += 1;
+        let running = self.items.iter().filter(|i| i.child.is_some() && !i.finished()).count();
+        for item in self.items.iter_mut().filter(|i| i.child.is_none()).take(limit.saturating_sub(running)) {
+            item.child = Some(download::start_job(item.task.clone(), &self.settings, item.job.clone(), item.previous.take()));
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn enqueue(
-        &mut self,
-        url: String,
-        kind: Kind,
-        height: Option<u32>,
-        thumb: Option<PathBuf>,
-        info_json: Option<PathBuf>,
-        playlist: Option<SharedString>,
-    ) {
+    fn enqueue(&mut self, url: String, kind: Kind, height: Option<u32>, playlist: Option<SharedString>, extra: Extra) {
         // Two copies at once write the same file names and break each other
-        if self.items.iter().any(|i| i.url == url && !i.finished()) {
+        if self.items.iter().any(|i| i.task.url == url && !i.finished()) {
             self.notify(false, Mark::Info, t("already downloading"), url);
             return;
         }
         let job = Shared::default();
-        job.lock().unwrap().thumb = thumb;
+        {
+            let mut job = job.lock().unwrap();
+            job.thumb = extra.thumb;
+            job.title = extra.title.clone().unwrap_or_default();
+        }
         let audio = kind == Kind::Audio;
         let format = if audio { self.audio_format } else { self.video_format };
+        let engine = extra.engine.unwrap_or_else(|| download::engine_for(&url, kind == Kind::Image, audio, format));
+        let kind = match engine {
+            EngineKind::Image => Kind::Image,
+            EngineKind::Direct => Kind::of_file(&url),
+            // A stream or video can't be saved as a picture; a connector decides when it runs
+            EngineKind::Hls | EngineKind::YtDlp if kind == Kind::Image => Kind::Video,
+            _ => kind,
+        };
+        let native_file = matches!(engine, EngineKind::Image | EngineKind::Direct);
         let dir = match &playlist {
             Some(name) if self.settings.playlist_folder => self.save_to.join(download::safe_folder(name)),
             _ => self.save_to.clone(),
@@ -447,11 +524,26 @@ impl Lupo {
         let temp = download::partial_dir().join(self.next_id.to_string());
         let mut req = download::Request { url: url.clone(), audio, height, format, dir, temp, info_json: None };
         let url_args = download::args(&req, &self.settings);
-        req.info_json = info_json;
+        req.info_json = extra.info_json;
+        let task = download::Task {
+            engine,
+            args: download::args(&req, &self.settings),
+            url,
+            audio,
+            height,
+            format,
+            image_format: self.image_format,
+            title_hint: extra.title,
+            dir: req.dir,
+            temp: req.temp,
+            auth: extra.auth,
+            overwrite_mode: self.settings.overwrite_mode,
+        };
         self.items.insert(
             0,
             Item {
                 quality: match (audio, height) {
+                    _ if native_file => String::new(),
                     (true, _) if format == "original" => "original".into(),
                     (true, _) if lossless(format) => "lossless".into(),
                     (true, _) => format!("{} kbps", self.settings.audio_bitrate),
@@ -460,17 +552,15 @@ impl Lupo {
                     (false, Some(h)) => format!("{h}p"),
                     (false, None) => "best".into(),
                 },
-                ext: format,
+                ext: if engine == EngineKind::Image { self.image_format } else { format },
                 playlist,
-                args: download::args(&req, &self.settings),
-                dir: req.dir,
-                temp: req.temp,
+                task,
                 url_args,
                 id: self.next_id,
-                url,
                 kind,
                 job,
                 child: None,
+                previous: None,
                 reported: false,
             },
         );
@@ -489,7 +579,7 @@ impl Lupo {
                     if looks_like_playlist(&url) {
                         self.queue_playlist(url, window, cx);
                     } else {
-                        self.enqueue(url, self.kind, height(self.quality).filter(|_| self.kind == Kind::Video), None, None, None);
+                        self.enqueue(url, self.kind, height(self.quality).filter(|_| self.kind == Kind::Video), None, Extra::default());
                     }
                 }
             }
@@ -500,20 +590,15 @@ impl Lupo {
     /// Smart mode: read the playlist, then queue every entry with the toolbar's choices.
     fn queue_playlist(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         self.notify(false, Mark::Info, t("reading the playlist…"), "");
-        let cookies = self.settings.cookies_from;
-        let fetch = cx.background_executor().spawn(async move { download::lookup(&url, cookies).map(|f| (url, f)) });
+        let (cookies, ip, limit) = (self.settings.cookies_from, self.settings.ip_version, self.settings.gallery_items());
+        // Read as a playlist even in image mode, so each entry's picture is saved, not the page's
+        let fetch = cx.background_executor().spawn(async move { download::lookup(&url, cookies, false, ip, limit).map(|f| (url, f)) });
         cx.spawn_in(window, async move |this, cx| {
             let result = fetch.await;
             this.update_in(cx, |this, _, cx| {
                 let h = height(this.quality).filter(|_| this.kind == Kind::Video);
                 match result {
-                    Ok((_, download::Fetched::Playlist(list))) => {
-                        let name: SharedString = list.title.into();
-                        for entry in list.entries.into_iter().rev() {
-                            this.enqueue(entry.url, this.kind, h, None, None, Some(name.clone()));
-                        }
-                    }
-                    Ok((url, download::Fetched::Video(v))) => this.enqueue(url, this.kind, h, v.thumb, v.info_json, None),
+                    Ok((url, found)) => this.enqueue_fetched(url, this.kind, h, found, None),
                     Err(err) => this.notify(false, Mark::Error, t("download failed"), t(&err)),
                 }
                 cx.notify();
@@ -571,6 +656,8 @@ pub(crate) fn thumb_box(thumb: Option<PathBuf>, kind: Kind, width: f32, cx: &App
             None => b.child(Icon::new(match kind {
                 Kind::Video => Lucide::Play,
                 Kind::Audio => Lucide::Music,
+                Kind::Image => Lucide::Image,
+                Kind::File => Lucide::File,
             })),
         })
 }
@@ -682,6 +769,8 @@ pub(crate) fn modal(panel: Div, close: fn(&mut Lupo), cx: &mut Context<Lupo>) ->
         .items_center()
         .justify_center()
         .bg(theme.overlay)
+        // Clicks and scrolling stop here instead of reaching the page behind
+        .occlude()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
@@ -767,8 +856,9 @@ impl Lupo {
     fn toolbar(&self, cx: &mut Context<Self>) -> Div {
         let view = cx.entity().downgrade();
         let (formats, format): (&'static [&'static str], _) = match self.kind {
-            Kind::Video => (&VIDEO_FORMATS, self.video_format),
             Kind::Audio => (&AUDIO_FORMATS, self.audio_format),
+            Kind::Image => (&IMAGE_FORMATS, self.image_format),
+            Kind::Video | Kind::File => (&VIDEO_FORMATS, self.video_format),
         };
         div()
             .flex()
@@ -806,7 +896,7 @@ impl Lupo {
                     &KINDS,
                     self.kind.label(),
                     view.clone(),
-                    |this, v| this.kind = if v == "audio" { Kind::Audio } else { Kind::Video },
+                    |this, v| this.kind = Kind::from_label(v),
                     cx,
                 ))
                 .when(self.kind == Kind::Video, |bar| {
@@ -829,8 +919,9 @@ impl Lupo {
                     format,
                     view.clone(),
                     |this, v| match this.kind {
-                        Kind::Video => this.video_format = v,
                         Kind::Audio => this.audio_format = v,
+                        Kind::Image => this.image_format = v,
+                        Kind::Video | Kind::File => this.video_format = v,
                     },
                     cx,
                 ))
@@ -850,7 +941,7 @@ impl Lupo {
     fn row(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let job = item.job.lock().unwrap();
-        let title = if job.title.is_empty() { item.url.clone() } else { job.title.clone() };
+        let title = if job.title.is_empty() { item.task.url.clone() } else { job.title.clone() };
         let (meta, failed) = match &job.state {
             State::Queued if !self.ytdlp_ready => (t("getting dependencies ready (first start takes a minute)…").to_string(), false),
             State::Queued => (t("waiting for a free slot").to_string(), false),
@@ -865,10 +956,13 @@ impl Lupo {
                 (m.join(" · "), false)
             }
             State::Done(path) if !path.exists() => (t("file was moved or deleted").into(), false),
-            State::Done(_) => {
+            State::Done(path) => {
                 let mut m: Vec<String> = job.seconds.map(duration).into_iter().collect();
                 m.extend(job.total.map(bytes));
-                m.extend([item.ext.to_uppercase(), t(&item.quality).to_string()]);
+                // A saved picture or plain file keeps whatever type the site sent
+                let native = job.photo || matches!(item.task.engine, EngineKind::Direct | EngineKind::Image);
+                let ext = if native { download::extension(&path.to_string_lossy()) } else { item.ext.to_string() };
+                m.extend([ext.to_uppercase(), t(&item.quality).to_string()].into_iter().filter(|part| !part.is_empty()));
                 if !job.uploader.is_empty() {
                     m.push(job.uploader.clone());
                 }
@@ -876,6 +970,7 @@ impl Lupo {
             }
             State::Failed(err) => (t(err).to_string(), true),
             State::Stopped => (t("stopped").into(), false),
+            State::Skipped => (t("already downloaded").into(), false),
             State::Paused => match job.total {
                 Some(total) if total > 0. => {
                     let sizes = tf("{} of {}", &[&bytes(job.done), &bytes(total)]);
@@ -907,7 +1002,9 @@ impl Lupo {
             ("stop and save", Lucide::Save, running && job.live && cfg!(unix)),
             ("show in folder", Lucide::FolderOpen, done_file.is_some()),
         ];
-        let thumb = job.thumb.clone();
+        // A finished picture is its own thumbnail
+        let thumb = job.thumb.clone().or_else(|| done_file.clone().filter(|_| job.photo || item.kind == Kind::Image));
+        let skipped = matches!(job.state, State::Skipped);
         drop(job);
 
         let action = if busy {
@@ -924,6 +1021,13 @@ impl Lupo {
                 .label(t("open"))
                 .min_w(px(140.))
                 .on_click(move |_, _, _| open(&path))
+        } else if skipped {
+            Button::new(("skipped", ix)).outline().icon(Lucide::ListX).label(t("remove from list")).min_w(px(140.)).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.job_action(id, "remove from list");
+                    cx.notify();
+                },
+            ))
         } else {
             Button::new(("retry", ix))
                 .outline()
@@ -1006,6 +1110,10 @@ impl Lupo {
         } else if outcome.updated_to.is_some() {
             self.notify(true, Mark::Done, t("updating dependencies"), t("ready!"));
         }
+        // First run, once the setup card is gone and only if it worked
+        if !self.toured && self.page == Page::Downloads && outcome.errors.is_empty() {
+            self.tour_step = Some(0);
+        }
     }
 
     /// Adds a notification card; the oldest go first when there are too many.
@@ -1073,12 +1181,13 @@ impl Lupo {
     /// Starts an item again; yt-dlp continues any partial files.
     fn restart(&mut self, ix: usize) {
         let item = &mut self.items[ix];
-        item.args = item.url_args.clone();
+        item.task.args = item.url_args.clone();
         let (thumb, title) = {
             let old = item.job.lock().unwrap();
             (old.thumb.clone(), old.title.clone())
         };
-        (item.job, item.child, item.reported) = (Shared::default(), None, false);
+        item.previous = item.child.take().filter(download::has_worker).or(item.previous.take());
+        (item.job, item.reported) = (Shared::default(), false);
         let mut job = item.job.lock().unwrap();
         (job.thumb, job.title) = (thumb, title);
         drop(job);
@@ -1104,7 +1213,7 @@ impl Lupo {
                 self.items.remove(ix);
                 return;
             }
-            ("cancel", Some(child)) => download::cancel(child, &item.job, item.temp.clone()),
+            ("cancel", Some(child)) => download::cancel(child, &item.job, item.task.temp.clone()),
             ("stop", Some(child)) => download::stop(child, &item.job),
             ("pause", Some(child)) => download::pause(child, &item.job),
             ("stop and save", Some(child)) => download::stop_and_save(child),
@@ -1182,17 +1291,27 @@ impl Lupo {
                     .gap_2()
                     .children(rows)
                     .when(count == 0, |list| {
+                        let muted = cx.theme().muted_foreground;
+                        let prompt = if !self.query.is_empty() {
+                            t("nothing matches the search")
+                        } else if self.tab == 3 {
+                            t("paste an image or gallery link to save its pictures")
+                        } else if self.tab == 4 {
+                            t("paste a playlist link to download all of its videos")
+                        } else {
+                            t("copy a link, then press paste link")
+                        };
                         list.items_center().justify_center().child(
                             div()
-                                .text_base()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(if !self.query.is_empty() {
-                                    t("nothing matches the search")
-                                } else if self.tab == 3 {
-                                    t("paste a playlist link to download all of its videos")
-                                } else {
-                                    t("copy a link, then press paste link")
-                                }),
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_4()
+                                // A search with no match stays plain text
+                                .when(self.query.is_empty(), |stack| {
+                                    stack.child(svg().data(EMPTY_CORGI).w(px(160.)).h(px(112.)).text_color(muted).opacity(0.75))
+                                })
+                                .child(div().text_base().text_color(muted).child(prompt)),
                         )
                     }),
             )
@@ -1236,7 +1355,7 @@ impl Lupo {
                         .child(if paused { t("all paused").to_string() } else { tf("{} downloading", &[&active]) })
                         .child(div().flex_1())
                         .child(div().text_color(theme.muted_foreground).child(numbers.join(" · ")))
-                        .child(div().text_color(theme.muted_foreground).child(sparkline(&self.speeds))),
+                        .when(self.settings.show_speed_graph, |row| row.child(div().text_color(theme.muted_foreground).child(sparkline(&self.speeds)))),
                 ),
         )
     }
@@ -1294,6 +1413,9 @@ impl Lupo {
                             .selected(self.page == Page::Settings)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.page = if this.page == Page::Settings { Page::Downloads } else { Page::Settings };
+                                if this.page == Page::Settings {
+                                    this.refresh_sites();
+                                }
                                 cx.notify();
                             })),
                     )
@@ -1314,23 +1436,49 @@ impl Render for Lupo {
             Page::Settings => self.settings_page(cx),
         };
         let dialog = self.pending.is_some().then(|| self.dialog(cx));
+        // The tour points at the downloads page, and waits behind the download dialog
+        let tour = (self.page == Page::Downloads && self.pending.is_none()).then(|| self.tour_overlay(cx)).flatten();
+        let changelog = self.show_changelog.then(|| self.changelog_modal(cx));
         let cards = self.cards(cx);
+        let wallpaper = self.background_image.clone().filter(|p| p.is_file());
+        let veil = cx.theme().background.opacity(settings::veil(self.settings.background_dim, cx.theme().is_dark()));
         div()
             .track_focus(&self.focus)
             .key_context("Lupo")
             .on_action(cx.listener(|this, _: &PasteLink, window, cx| {
                 // Not over the settings page or an open dialog
-                if matches!(this.page, Page::Downloads) && this.pending.is_none() {
+                if matches!(this.page, Page::Downloads) && this.pending.is_none() && !this.show_changelog {
                     this.paste(window, cx);
                 }
+            }))
+            // The tour's buttons aren't in the Tab order, so the keyboard drives it with these
+            .on_action(cx.listener(|this, _: &TourNext, _, cx| this.tour_key(tour::Move::Next, cx)))
+            .on_action(cx.listener(|this, _: &TourBack, _, cx| this.tour_key(tour::Move::Back, cx)))
+            // Escape closes whatever is on top
+            .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
+                if this.show_changelog {
+                    this.show_changelog = false;
+                } else if this.pending.is_some() {
+                    this.close_dialog();
+                } else if this.page == Page::Downloads && this.tour_step.is_some() {
+                    this.end_tour();
+                }
+                cx.notify();
             }))
             .size_full()
             .relative()
             .flex()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            // The picture, then the veil that keeps text readable; dialogs and cards stay opaque
+            .when_some(wallpaper, |root, path| {
+                root.child(div().absolute().inset_0().overflow_hidden().child(img(path).size_full().object_fit(ObjectFit::Cover)))
+                    .child(div().absolute().inset_0().bg(veil))
+            })
             .child(div().flex_1().min_w_0().flex().flex_col().child(title_bar).child(div().flex_1().min_h_0().child(page)))
             .children(dialog)
+            .children(tour)
+            .children(changelog)
             .children(cards)
     }
 }

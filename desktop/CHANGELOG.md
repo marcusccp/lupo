@@ -1,3 +1,28 @@
+## 0.19.0
+
+[+] Direct file and video stream links download inside Lupo, and a paused stream continues where it stopped
+[+] Photos and galleries from Reddit, X, Bluesky, Pinterest and more: pick the pictures, keep them as they are or save as PNG, JPG or WebP
+[+] Image choice in the toolbar and an images tab in the list
+[+] Settings → advanced: skip links you already downloaded, and save space on identical files
+[+] Connectors folder: add a .json file to teach Lupo another site
+[+] Connector sites that need a sign-in download with it, retries included
+[+] Instagram photo posts: pick any slide of a carousel
+[+] Sign in in your browser when a link asks for it, and Lupo picks up the stream the page plays
+[+] Settings → advanced → connectors: sign in and out of each site, Instagram too
+[+] A resting corgi when the download list is empty
+[+] Settings → general: your own background image, with four levels of how much it shows
+[+] New themes: Catppuccin Mocha and Latte, Nord, Gruvbox dark and light, Tokyo Night, Dracula, Solarized light
+[+] What's new: click the version at the bottom of Settings
+[+] A short tour on first start
+[+] Settings → general: a live preview of the file name you picked
+[+] Settings → general → when file exists: replace it, keep both or skip
+[+] Settings → downloads → max gallery items: 25, 50, 100 or 300 pictures from one gallery
+[+] Settings → general: turn the speed graph off
+[+] More image sites on Intel Macs and ARM Linux computers that have Python 3
+[\~] Background images show more faintly, so text is easier to read
+[\~] Escape closes the download window
+[\~] Clicks no longer pass through a window to the list behind it
+
 ## 0.1.8
 
 [\~] New Lupo icon on Mac, Windows and Linux

@@ -1,5 +1,5 @@
-//! yt-dlp, ffmpeg/ffprobe and Deno, downloaded into Lupo's folder on first run so the app
-//! works on a fresh macOS, Windows or Linux machine. yt-dlp is replaced on start when a newer
+//! yt-dlp, ffmpeg/ffprobe, Deno and gallery-dl, downloaded into Lupo's folder on first run so the app
+//! works on a fresh macOS, Windows or Linux machine (gallery-dl through pip where it has no build). yt-dlp is replaced on start when a newer
 //! release is out, because YouTube changes often break older versions (HTTP 403).
 //!
 //! Each tool is unpacked into its own folder. yt-dlp uses its unpacked ("onedir") build:
@@ -65,7 +65,7 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
-/// The PATH yt-dlp runs with: Lupo's own, plus Homebrew's folders, which apps opened
+/// The PATH extractors run with: Lupo's own, plus Homebrew's folders, which apps opened
 /// from Finder don't get.
 fn search_path() -> Vec<PathBuf> {
     let mut path: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
@@ -96,6 +96,17 @@ pub fn ytdlp() -> Command {
     }
     cmd.env("PATH", std::env::join_paths(search_path()).unwrap_or_default());
     cmd
+}
+
+pub fn gallery_dl() -> Option<Command> {
+    let path = binary("gallery-dl", &format!("gallery-dl{EXE}")).or_else(|| on_path("gallery-dl"))?;
+    let mut cmd = command(path);
+    cmd.env("PATH", std::env::join_paths(search_path()).unwrap_or_default());
+    Some(cmd)
+}
+
+pub fn has_gallery_dl() -> bool {
+    gallery_dl().is_some()
 }
 
 pub fn fetch(url: &str, to: &Path) -> bool {
@@ -142,8 +153,8 @@ fn percent(line: &[u8]) -> Option<f32> {
     (0.0..=100.0).contains(&p).then_some(p)
 }
 
-/// Each tool: its folder name, the programs it must contain, and the archives to unpack.
-fn sources() -> [(&'static str, Vec<String>, Vec<String>); 3] {
+/// Each tool: its folder name, the programs it must contain, and the files to download.
+fn sources() -> Vec<(&'static str, Vec<String>, Vec<String>)> {
     let ytdlp_zip = match (OS, ARM) {
         ("win", true) => "yt-dlp_win_arm64.zip",
         ("win", false) => "yt-dlp_win.zip",
@@ -168,11 +179,23 @@ fn sources() -> [(&'static str, Vec<String>, Vec<String>); 3] {
         (_, true) => "aarch64-unknown-linux-gnu",
         _ => "x86_64-unknown-linux-gnu",
     };
-    [
+    let mut sources = vec![
         ("yt-dlp", vec![YTDLP.into()], vec![format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{ytdlp_zip}")]),
         ("ffmpeg", vec![format!("ffmpeg{EXE}"), format!("ffprobe{EXE}")], ffmpeg),
         ("deno", vec![format!("deno{EXE}")], vec![format!("https://github.com/denoland/deno/releases/latest/download/deno-{deno}.zip")]),
-    ]
+    ];
+    let gallery = match (OS, ARM) {
+        ("macos", true) => Some("gallery-dl_macos"),
+        ("linux", false) => Some("gallery-dl_linux"),
+        ("win", _) => Some("gallery-dl_windows.exe"),
+        _ => None,
+    };
+    if let Some(asset) = gallery {
+        sources.push(("gallery-dl", vec![format!("gallery-dl{EXE}")], vec![format!(
+            "https://github.com/gdl-org/builds/releases/latest/download/{asset}"
+        )]));
+    }
+    sources
 }
 
 /// What a finished setup did, for the last toast.
@@ -196,7 +219,7 @@ pub fn ensure(update: bool, r: &Report) -> Outcome {
 /// only counts while it is the newest release, since an old one is what breaks YouTube.
 fn ensure_in(dir: &Path, update: bool, r: &Report, system: &dyn Fn(&str) -> Option<PathBuf>) -> Outcome {
     let mut out = Outcome::default();
-    // What needs downloading, as two steps on the tasks card: yt-dlp with the Deno it uses, then ffmpeg
+    // The extractors and Deno share the first step. ffmpeg has its own.
     let mut steps: [Vec<_>; 2] = Default::default();
     for (tool, files, urls) in sources() {
         let installed = files.iter().all(|f| find(&dir.join(tool), f).is_some());
@@ -208,10 +231,10 @@ fn ensure_in(dir: &Path, update: bool, r: &Report, system: &dyn Fn(&str) -> Opti
         if !installed {
             let names: Vec<&str> = if tool == "yt-dlp" { vec!["yt-dlp"] } else { files.iter().map(|f| f.strip_suffix(EXE).unwrap_or(f)).collect() };
             let found: Option<Vec<PathBuf>> = names.iter().map(|n| system(n)).collect();
-            if let Some(found) = found {
-                if tool != "yt-dlp" || !update || latest_ytdlp().is_none_or(|latest| version(&found[0]).as_deref() == Some(latest.as_str())) {
-                    continue;
-                }
+            if let Some(found) = found
+                && (tool != "yt-dlp" || !update || latest_ytdlp().is_none_or(|latest| version(&found[0]).as_deref() == Some(latest.as_str())))
+            {
+                continue;
             }
         }
         steps[usize::from(tool == "ffmpeg")].push((tool, files, urls, newer));
@@ -232,7 +255,82 @@ fn ensure_in(dir: &Path, update: bool, r: &Report, system: &dyn Fn(&str) -> Opti
             }
         }
     }
+    if needs_pip_gallery()
+        && find(&dir.join("gallery-dl"), "gallery-dl").is_none()
+        && system("gallery-dl").is_none()
+        && let Some(python) = pip_python(system)
+    {
+        report(r, "setting up lupo", tf("installing dependencies{}", &[&""]), 100.);
+        // An extra: Lupo works without it, so a failure here isn't a broken setup
+        match pip_gallery(dir, &python) {
+            Ok(()) => out.installed.push("gallery-dl"),
+            Err(e) => eprintln!("gallery-dl: {e}"),
+        }
+    }
     out
+}
+
+/// gdl-org/builds has no gallery-dl for Intel Macs or ARM Linux.
+fn needs_pip_gallery() -> bool {
+    matches!((OS, ARM), ("macos", false) | ("linux", true))
+}
+
+/// A Python that has pip. macOS's /usr/bin/python3 is only a stub until the command line tools
+/// are installed, and running the stub opens their install window.
+fn pip_python(system: &dyn Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    let python = system("python3").or_else(|| on_path("python3"))?;
+    let works = |cmd: &mut Command| cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    if OS == "macos" && python == Path::new("/usr/bin/python3") && !works(command("xcode-select").arg("-p")) {
+        return None;
+    }
+    works(command(&python).args(["-m", "pip", "--version"])).then_some(python)
+}
+
+const PIP_LAUNCHER: &str = r#"import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "pkgs"))
+import gallery_dl
+raise SystemExit(gallery_dl.main())
+"#;
+
+/// The launcher starts the Python pip installed for. Opened from Finder, `env python3` would find
+/// macOS's stub first, which opens the command line tools' install window.
+fn pip_launcher(python: &Path) -> String {
+    // A #! line can't hold spaces
+    let python = python.to_str().filter(|p| !p.contains(char::is_whitespace)).unwrap_or("/usr/bin/env python3");
+    format!("#!{python}\n{PIP_LAUNCHER}")
+}
+
+/// Like `install`, but pip fetches the packages into Lupo's folder and a small script starts them.
+fn pip_gallery(dir: &Path, python: &Path) -> Result<(), String> {
+    let work = dir.join("gallery-dl.part");
+    let build = || -> Result<(), String> {
+        let err = |e: std::io::Error| e.to_string();
+        let _ = fs::remove_dir_all(&work);
+        let packages = work.join("pkgs");
+        fs::create_dir_all(&packages).map_err(err)?;
+        let out = command(python)
+            .args(["-m", "pip", "install", "--no-input", "--disable-pip-version-check", "--quiet", "--target"])
+            .arg(&packages)
+            .arg("gallery-dl")
+            .output()
+            .map_err(err)?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let launcher = work.join("gallery-dl");
+        fs::write(&launcher, pip_launcher(python)).map_err(err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).map_err(err)?;
+        }
+        let target = dir.join("gallery-dl");
+        let _ = fs::remove_file(&target).or_else(|_| fs::remove_dir_all(&target));
+        fs::rename(&work, target).map_err(err)
+    };
+    build().inspect_err(|_| {
+        let _ = fs::remove_dir_all(&work);
+    })
 }
 
 /// One step on the tasks card, such as "downloading dependencies (1/2)". Its bar covers every
@@ -287,7 +385,7 @@ fn version_from_redirect(url: &str) -> Option<String> {
     (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')).then(|| v.to_string())
 }
 
-/// Downloads and unpacks into `<tool>.part`, then renames it to `<tool>`. A failed attempt
+/// Downloads into `<tool>.part`, then renames it to `<tool>`. A failed attempt
 /// deletes its `.part` folder, so nothing is left behind either way.
 fn install(dir: &Path, tool: &str, files: &[String], urls: &[String], step: &mut Step) -> Result<(), String> {
     let work = dir.join(format!("{tool}.part"));
@@ -309,10 +407,14 @@ fn install_into(dir: &Path, work: &Path, tool: &str, files: &[String], urls: &[S
             return Err(tf("couldn't download {}", &[url]));
         }
         step.show("installing dependencies{}", 100.);
-        if !unpack(&archive, work) {
-            return Err(tf("couldn't unpack {}", &[url]));
+        if [".zip", ".tar.xz", ".tar.gz"].iter().any(|ext| url.ends_with(ext)) {
+            if !unpack(&archive, work) {
+                return Err(tf("couldn't unpack {}", &[url]));
+            }
+            fs::remove_file(archive).map_err(err)?;
+        } else {
+            fs::rename(archive, work.join(&files[0])).map_err(err)?;
         }
-        fs::remove_file(archive).map_err(err)?;
         step.done += 1;
     }
     for file in files {
@@ -617,6 +719,87 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn installs_a_standalone_binary() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/lupo-raw-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join(format!("release-binary{EXE}"));
+        let bytes = b"standalone release bytes";
+        fs::write(&raw, bytes).unwrap();
+        let url = url::Url::from_file_path(raw).unwrap().to_string();
+        let file = format!("gallery-dl{EXE}");
+        let r = Report::default();
+        let mut step = Step { r: &r, title: "", label: String::new(), done: 0, total: 1 };
+        install(&dir, "gallery-dl", std::slice::from_ref(&file), &[url], &mut step).unwrap();
+        let installed = dir.join("gallery-dl").join(file);
+        assert_eq!(fs::read(&installed).unwrap(), bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(installed).unwrap().permissions().mode() & 0o777, 0o755);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(dir.join("gallery-dl")).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Offline: a stand-in Python plays pip, then the computer's own runs the launcher.
+    #[cfg(unix)]
+    #[test]
+    fn pip_gallery_installs_a_launcher() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/lupo-pip-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("tools");
+        fs::create_dir_all(&dir).unwrap();
+        let fake = |name: &str, script: &str| {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        assert!(pip_gallery(&dir, &fake("broken", "exit 1")).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "no .part left behind");
+
+        let pip = fake(
+            "python3",
+            r#"while [ "$1" != "--target" ]; do shift; done
+mkdir -p "$2/gallery_dl"
+printf 'def main():\n    print("from pkgs")\n    return 0\n' > "$2/gallery_dl/__init__.py""#,
+        );
+        pip_gallery(&dir, &pip).unwrap();
+        let left: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["gallery-dl"]);
+        let launcher = find(&dir.join("gallery-dl"), "gallery-dl").unwrap();
+        assert_eq!(launcher, dir.join("gallery-dl/gallery-dl"));
+        assert_eq!(fs::read_to_string(&launcher).unwrap(), format!("#!{}\n{PIP_LAUNCHER}", pip.display()));
+        assert!(pip_launcher(Path::new("/a b/python3")).starts_with("#!/usr/bin/env python3\n"));
+        assert_eq!(fs::metadata(&launcher).unwrap().permissions().mode() & 0o777, 0o755);
+        assert!(dir.join("gallery-dl/pkgs/gallery_dl/__init__.py").is_file());
+        // The stand-in can't run Python, so the computer's own runs the launcher's script
+        if let Some(python) = on_path("python3") {
+            let out = command(python).arg(&launcher).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "from pkgs\n", "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The real pip install, as Intel Macs and ARM Linux get it.
+    #[test]
+    #[ignore = "downloads gallery-dl from PyPI"]
+    fn pip_installs_the_real_gallery_downloader() {
+        let dir = std::env::temp_dir().join("lupo-pip-real");
+        let _ = fs::remove_dir_all(&dir);
+        pip_gallery(&dir, &pip_python(&|_| None).expect("python3 with pip")).unwrap();
+        let out = command(find(&dir.join("gallery-dl"), "gallery-dl").unwrap()).arg("--version").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        println!("version {}", String::from_utf8_lossy(&out.stdout).trim());
+        assert!(!dir.join("gallery-dl.part").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Whatever curl or GitHub send back, the toast only ever gets 0-100% and a dotted number.
     #[test]
     fn parsers_stay_in_range() {
@@ -634,7 +817,7 @@ mod tests {
         });
     }
 
-    /// A clean install of all three tools, as a new user gets it. CI runs this on each OS.
+    /// A clean install of all supported tools, as a new user gets it. CI runs this on each OS.
     #[test]
     #[ignore = "downloads about 200 MB"]
     fn installs_everything() {
@@ -643,12 +826,19 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let r = Report::default();
         let out = ensure_in(&dir, false, &r, &|_| None);
-        assert_eq!(out, Outcome { installed: vec!["yt-dlp", "deno", "ffmpeg"], ..Default::default() });
-        // Only the three tool folders: no archives, no .part folders
+        let sources = sources();
+        let mut expected: Vec<_> = sources.iter().map(|(tool, _, _)| *tool).collect();
+        expected.sort_by_key(|tool| *tool == "ffmpeg");
+        if needs_pip_gallery() && pip_python(&|_| None).is_some() {
+            expected.push("gallery-dl");
+        }
+        assert_eq!(out, Outcome { installed: expected.clone(), ..Default::default() });
+        // Only the tool folders: no archives, no .part folders
         let mut left: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
-        assert_eq!(left, ["deno", "ffmpeg", "yt-dlp"]);
-        for (tool, files, _) in sources() {
+        expected.sort_unstable();
+        assert_eq!(left, expected);
+        for (tool, files, _) in sources {
             for file in files {
                 let path = find(&dir.join(tool), &file).unwrap();
                 let flag = if tool == "ffmpeg" { "-version" } else { "--version" };
@@ -667,13 +857,9 @@ mod tests {
         let dir = std::env::temp_dir().join("lupo-update-test");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        // ffmpeg and Deno from the real install, so only yt-dlp is downloaded
-        let real = super::dir().unwrap();
-        #[cfg(unix)]
-        for tool in ["ffmpeg", "deno"] {
-            std::os::unix::fs::symlink(real.join(tool), dir.join(tool)).unwrap();
-        }
-        let [(tool, files, urls), ..] = sources();
+        // Only yt-dlp needs a real executable in this test.
+        let system = |tool: &str| (tool != "yt-dlp").then(|| PathBuf::from(tool));
+        let (tool, files, urls) = sources().into_iter().next().unwrap();
         let old = urls[0].replace("latest/download", "download/2026.10.21");
         let r = Report::default();
         let mut step = Step { r: &r, title: "setting up lupo", label: String::new(), done: 0, total: 1 };
@@ -685,13 +871,13 @@ mod tests {
         assert_eq!(version(&dir), "2026.10.21");
 
         let latest = latest_ytdlp().unwrap();
-        let out = ensure_in(&dir, true, &r, &|_| None);
+        let out = ensure_in(&dir, true, &r, &system);
         assert_eq!(out, Outcome { updated_to: Some(latest.clone()), ..Default::default() });
         assert_eq!(version(&dir), latest);
         let status = r.lock().unwrap().clone().unwrap();
         assert_eq!((status.title, status.text.as_str(), status.percent), ("updating dependencies", "installing dependencies", 100.));
         // Already current: no download
-        assert_eq!(ensure_in(&dir, true, &r, &|_| None), Outcome::default());
+        assert_eq!(ensure_in(&dir, true, &r, &system), Outcome::default());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
