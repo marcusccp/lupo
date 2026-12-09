@@ -27,7 +27,7 @@ struct Step {
 const TOUR: [Step; STEPS] = [
     Step { title: "paste a link", body: "copy a video, audio, image, gallery, playlist or file link, then press paste link (cmd+v or ctrl+v).", right: false, x: 16., y: 56. },
     Step { title: "smart mode", body: "on: paste link downloads right away with the toolbar choices. off: you pick quality, format or pictures first.", right: false, x: 156., y: 56. },
-    Step { title: "pickers and folder", body: "switch between video, audio and image, choose the quality and format, and set where files are saved.", right: false, x: 256., y: 56. },
+    Step { title: "pickers and folder", body: "switch between video and audio, choose the quality and format, and set where files are saved.", right: false, x: 256., y: 56. },
     Step { title: "your downloads", body: "filter by all, video, audio, images or playlists, search and sort. pause, resume or open each file from its row.", right: false, x: 32., y: 108. },
     Step { title: "settings", body: "themes, duplicate skipping, sign-in cookies and the connectors folder live here. the version at the bottom shows what's new.", right: true, x: 24., y: 56. },
 ];

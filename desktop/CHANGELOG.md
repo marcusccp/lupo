@@ -1,3 +1,12 @@
+## 0.19.1
+
+[+] Animated GIF, WebP and looping video backgrounds in Settings → general
+[+] 20 new distinct themes with color swatches in Settings → general → theme
+[+] Settings → downloads → image format: choose original, PNG, JPG or WebP for downloaded images
+[\~] Switching between tabs and Smart Mode stays in sync without getting stuck on images
+[\~] Video pages no longer save their preview thumbnail when a video download fails
+[\~] Dropdown menus refresh cleanly after picking an option and scroll smoothly when long
+
 ## 0.19.0
 
 [+] Direct file and video stream links download inside Lupo, and a paused stream continues where it stopped

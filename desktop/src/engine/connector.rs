@@ -228,7 +228,7 @@ fn extract(
         Some("image") => EngineKind::Image,
         Some("yt-dlp" | "ytdlp") => EngineKind::YtDlp,
         Some(_) => return Err("unknown connector media kind".into()),
-        None => classify_media(&media, false),
+        None => classify_media(&media),
     };
     if final_url.scheme() == "https" && media.scheme() == "http" {
         auth = RequestAuth::default();

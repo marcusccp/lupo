@@ -37,6 +37,11 @@ pub fn is_image_url(url: &str) -> bool {
         || (site(&url, "reddit.com") && url.path().starts_with("/gallery/"))
 }
 
+/// A picture file or a picture host's link, not a page around it.
+pub fn is_direct_image_url(url: &str) -> bool {
+    web_url(url).is_ok_and(|u| direct_image(&u))
+}
+
 pub fn is_natively_covered(url: &str) -> bool {
     let Ok(url) = web_url(url) else { return false };
     direct_image(&url)

@@ -243,6 +243,8 @@ pub struct Progress {
     pub live: bool,
     /// What arrived is a picture, even if the row was added as something else
     pub photo: bool,
+    /// Saved as a plain file: the row's kind comes from the finished file's name
+    pub direct_file: bool,
 }
 
 pub type Shared = Arc<Mutex<Progress>>;
@@ -287,7 +289,7 @@ pub struct Task {
     pub overwrite_mode: &'static str,
 }
 
-const AUDIO_EXTS: [&str; 6] = ["mp3", "m4a", "flac", "wav", "ogg", "opus"];
+const AUDIO_EXTS: [&str; 11] = ["mp3", "m4a", "flac", "wav", "ogg", "opus", "aiff", "aif", "wv", "aac", "m4b"];
 
 /// The lowercased extension of a link's path or of a file name.
 pub fn extension(link: &str) -> String {
@@ -309,8 +311,8 @@ fn adjusted(engine: EngineKind, url: &str, audio: bool, format: &str) -> EngineK
 }
 
 /// Which engine downloads a pasted link.
-pub fn engine_for(url: &str, prefer_image: bool, audio: bool, format: &str) -> EngineKind {
-    adjusted(engine::classify_url(url, prefer_image), url, audio, format)
+pub fn engine_for(url: &str, audio: bool, format: &str) -> EngineKind {
+    adjusted(engine::classify_url(url), url, audio, format)
 }
 
 pub(crate) const MISSING: &str = "couldn't start the downloader. check your internet connection and restart lupo";
@@ -459,7 +461,8 @@ fn run(mut task: Task, o: Options, shared: &Shared, handle: &Handle) {
                 pictures = Some(collection);
                 task.auth = auth;
             }
-            Err(_) if is_social(&media) => engine = EngineKind::YtDlp,
+            // A page, not a picture file (a video pin or post): the video reader gets a try
+            Err(_) if !image::is_direct_image_url(&media) => engine = EngineKind::YtDlp,
             Err(error) => return finish(shared, State::Failed(friendly_native(&error))),
         }
     }
@@ -507,7 +510,11 @@ fn run(mut task: Task, o: Options, shared: &Shared, handle: &Handle) {
 
 fn run_native(engine: EngineKind, url: String, pictures: Option<image::ImageCollection>, task: &Task, o: Options, shared: &Shared, cancel: CancelFlag) {
     let (dir, temp, hint) = (task.dir.clone(), task.temp.clone(), task.title_hint.clone());
-    shared.lock().unwrap().photo = engine == EngineKind::Image;
+    {
+        let mut p = shared.lock().unwrap();
+        p.photo = engine == EngineKind::Image;
+        p.direct_file = engine == EngineKind::Direct;
+    }
     #[cfg(target_os = "macos")]
     let awake = o.keep_awake.then(|| command("caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn().ok()).flatten();
     #[cfg(not(target_os = "macos"))]
@@ -604,6 +611,10 @@ fn run_ytdlp(task: &Task, o: Options, shared: &Shared, handle: &Handle) -> (Stat
     // yt-dlp prints no final path when it skips the video; the .srt sits next to where the video would be
     if ok && format == "srt" {
         file = shared.lock().unwrap().planned.as_deref().and_then(subtitle_file);
+    }
+    // Exited fine with no video (a photos-only post): the native engines may still find something
+    if ok && file.is_none() && format != "srt" {
+        return (State::Failed(friendly(&errors)), true);
     }
     let mut failure = None;
     if let (true, Some(path), Some((ext, encoder))) = (ok, &file, converted(format)) {
@@ -904,10 +915,11 @@ fn extract_images(url: &str, cookies_from: &str, ip_version: &str, limit: usize,
         }
         gallery_dl::extract(url, cookies_from, limit).ok().map(|(found, auth)| (found, auth, true))
     };
+    // Any other page is left to the gallery reader: its preview picture is not what was asked for
     let found = if image::is_natively_covered(url) {
         native().or_else(|error| gallery().ok_or(error))
     } else {
-        gallery().map_or_else(native, Ok)
+        gallery().ok_or_else(|| NO_PHOTOS.to_string())
     };
     found.map(|(found, auth, resolved)| (first_pictures(found, limit), auth, resolved))
 }
@@ -984,7 +996,6 @@ fn fallback(url: &str, cookies_from: &str, ip_version: &str, limit: usize, auth:
     match direct_lookup_with_auth(url, ip_version, true, auth) {
         Ok(found) => Some(found),
         Err(error) if try_images && error == WEB_PAGE => image_lookup(url, cookies_from, ip_version, limit, auth).ok(),
-        Err(_) if try_images => image_lookup_with_auth(url, ip_version, limit, auth).ok(),
         Err(_) => None,
     }
 }
@@ -1043,10 +1054,9 @@ fn connector_lookup(url: &str, cookies_from: &str, ip_version: &str, limit: usiz
 const PLAYLIST_LIMIT: &str = "1:300";
 
 /// What a link points to: a video (with its qualities), a playlist (with its entries), one or
-/// more pictures, or a plain file. `prefer_image` is set when the toolbar says "image", and a
-/// gallery lists at most `limit` pictures.
-pub fn lookup(url: &str, cookies_from: &str, prefer_image: bool, ip_version: &str, limit: usize) -> Result<Fetched, String> {
-    match engine::classify_url(url, prefer_image) {
+/// more pictures, or a plain file. A gallery lists at most `limit` pictures.
+pub fn lookup(url: &str, cookies_from: &str, ip_version: &str, limit: usize) -> Result<Fetched, String> {
+    match engine::classify_url(url) {
         EngineKind::Connector => connector_lookup(url, cookies_from, ip_version, limit),
         EngineKind::Hls => hls_lookup_with_auth(url, ip_version, None, &RequestAuth::default()),
         // No pictures there (a video post, an unreadable page): the video reader gets a try
@@ -1151,7 +1161,6 @@ pub fn browser_sign_in_and_lookup(
     target: SignInTarget,
     original_url: String,
     cookies_from: &'static str,
-    prefer_image: bool,
     ip_version: &'static str,
     limit: usize,
     cancel: engine::CancelFlag,
@@ -1172,7 +1181,7 @@ pub fn browser_sign_in_and_lookup(
             let auth = RequestAuth::for_domains(target.domains, media.headers.clone(), capture.cookies.clone());
             captured_lookup(media.kind, &media.url, title, ip_version, limit, &auth)
         }
-        None => lookup(&original_url, cookies_from, prefer_image, ip_version, limit),
+        None => lookup(&original_url, cookies_from, ip_version, limit),
     }
 }
 
@@ -1381,6 +1390,34 @@ mod tests {
         assert_eq!(adjusted(Direct, "https://a.b/song.FLAC#t", true, "mp3"), Direct);
         assert_eq!(adjusted(Direct, "https://a.b/clip.mp4", false, "gif"), YtDlp);
         assert_eq!(adjusted(Hls, "https://a.b/x.m3u8", true, "mp3"), Hls);
+    }
+
+    /// When no video is found, a file or a picture file is taken, but never a web page's preview picture.
+    #[test]
+    fn fallback_takes_files_but_not_a_pages_preview_picture() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let mut reader = BufReader::new(stream);
+                let mut request = String::new();
+                while reader.read_line(&mut request).is_ok_and(|n| n > 2) {}
+                let (kind, body) = if request.contains("/page") {
+                    ("text/html", r#"<html><head><meta property="og:image" content="/banner.jpg"></head></html>"#)
+                } else if request.contains("/photo") {
+                    ("image/png", "png")
+                } else {
+                    ("video/mp4", "0123456789")
+                };
+                let sent = if request.starts_with("HEAD ") { "" } else { body };
+                let _ = write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{sent}", body.len());
+            }
+        });
+        let found = |path: &str| fallback(&format!("{root}{path}"), "none", "ipv4", 10, &RequestAuth::default(), true);
+        assert!(found("/page").is_none());
+        assert!(matches!(found("/photo"), Some(Fetched::Image(_))));
+        assert!(matches!(found("/clip"), Some(Fetched::DirectFile(_))));
     }
 
     #[test]
@@ -1654,15 +1691,15 @@ fn real_download() {
     assert!(dir.join("Me at the zoo.mp4").exists() && dir.join("Me at the zoo.gif").exists());
     // Each download's temp folder is gone once its files moved over
     assert!(fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".t")));
-    let Ok(Fetched::Video(info)) = lookup("https://www.youtube.com/watch?v=jNQXAC9IVRw", "none", false, "auto", 100) else { panic!("not a video") };
+    let Ok(Fetched::Video(info)) = lookup("https://www.youtube.com/watch?v=jNQXAC9IVRw", "none", "auto", 100) else { panic!("not a video") };
     assert!(info.qualities.iter().any(|q| q.0 == 240), "{:?}", info.qualities);
     assert!(info.thumb.is_some_and(|p| p.metadata().unwrap().len() > 1000));
-    let Ok(Fetched::Playlist(list)) = lookup("https://www.youtube.com/@jawed/videos", "none", false, "auto", 100) else { panic!("not a playlist") };
+    let Ok(Fetched::Playlist(list)) = lookup("https://www.youtube.com/@jawed/videos", "none", "auto", 100) else { panic!("not a playlist") };
     assert!(list.entries.iter().any(|e| e.title == "Me at the zoo" && e.url.starts_with("https://")));
     assert!(thumbnail("../../etc", "file:///etc/passwd").is_none());
 
     // Download from the saved lookup vs. from the URL; same file, less time
-    let Ok(Fetched::Video(info)) = lookup("https://www.youtube.com/watch?v=jNQXAC9IVRw", "none", false, "auto", 100) else { panic!("not a video") };
+    let Ok(Fetched::Video(info)) = lookup("https://www.youtube.com/watch?v=jNQXAC9IVRw", "none", "auto", 100) else { panic!("not a video") };
     let saved = info.info_json.expect("lookup saved its JSON");
     let mut took = Vec::new();
     for info_json in [None, Some(saved)] {

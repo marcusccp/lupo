@@ -13,11 +13,14 @@ use gpui_kit::component::{
 };
 use std::{
     borrow::Cow,
+    collections::HashMap,
     path::PathBuf,
     process::Command,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+mod background;
 mod changelog;
 #[cfg(test)]
 mod check;
@@ -120,8 +123,8 @@ impl Kind {
 
     fn from_label(label: &str) -> Self {
         match label {
+            // A saved "image" from before pictures moved to settings becomes video
             "audio" => Kind::Audio,
-            "image" => Kind::Image,
             _ => Kind::Video,
         }
     }
@@ -130,7 +133,7 @@ impl Kind {
     fn of_file(name: &str) -> Self {
         match download::extension(name).as_str() {
             _ if download::is_audio_file(name) => Kind::Audio,
-            "mp4" | "mkv" | "webm" | "mov" => Kind::Video,
+            "mp4" | "mkv" | "webm" | "mov" | "m4v" | "avi" | "ts" | "flv" | "wmv" => Kind::Video,
             "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "svg" | "avif" => Kind::Image,
             _ => Kind::File,
         }
@@ -143,7 +146,8 @@ enum Page {
     Settings,
 }
 
-const KINDS: [&str; 3] = ["video", "audio", "image"];
+const KINDS: [&str; 2] = ["video", "audio"];
+const TOOLBAR_KINDS: [&str; 3] = ["video", "audio", "image"];
 const IMAGE_FORMATS: [&str; 4] = ["original", "png", "jpg", "webp"];
 const QUALITIES: [&str; 8] = ["best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "240p"];
 // "gif" is a silent 480 px clip; "srt" is the subtitles alone
@@ -158,11 +162,98 @@ fn lossless(format: &str) -> bool {
 const TABS: [&str; 5] = ["all", "video", "audio", "images", "playlists"];
 const SORTS: [&str; 4] = ["newest", "oldest", "title", "size"];
 
+/// What the toolbar shows for "download": the `images` filter tab previews image mode
+/// transiently without mutating the saved video/audio mode.
+fn toolbar_kind(tab: usize, kind: Kind) -> Kind {
+    if tab == 3 { Kind::Image } else { kind }
+}
+
+/// Syncs `kind` when the user clicks a filter tab. Returns `true` when `kind` changed.
+fn apply_tab(tab: usize, kind: &mut Kind) -> bool {
+    let next = match tab {
+        1 => Kind::Video,
+        2 => Kind::Audio,
+        _ => return false,
+    };
+    if *kind == next {
+        return false;
+    }
+    *kind = next;
+    true
+}
+
+/// Syncs `tab` and `kind` when the user picks from the toolbar's "download" menu.
+fn apply_toolbar_kind(tab: &mut usize, kind: &mut Kind, label: &str) {
+    match label {
+        "video" => {
+            *kind = Kind::Video;
+            if matches!(*tab, 2 | 3) {
+                *tab = 1;
+            }
+        }
+        "audio" => {
+            *kind = Kind::Audio;
+            if matches!(*tab, 1 | 3) {
+                *tab = 2;
+            }
+        }
+        "image" => {
+            *tab = 3;
+        }
+        _ => {}
+    }
+}
+
 /// Values and labels shown through `t`, for the translation test.
 #[cfg(test)]
 pub(crate) fn translated_choices() -> Vec<&'static str> {
     let labels = ["download", "quality", "format", "sort", "best", "original", "lossless", "subtitles", "file", "setting up lupo", "updating lupo", "updating dependencies"];
-    KINDS.into_iter().chain(TABS).chain(SORTS).chain(labels).collect()
+    TOOLBAR_KINDS.into_iter().chain(TABS).chain(SORTS).chain(labels).collect()
+}
+
+#[test]
+fn tabs_and_toolbar_stay_in_sync_without_getting_stuck_on_image() {
+    let mut kind = Kind::Video;
+    let mut seen = Vec::new();
+    for tab in [0, 1, 2, 3, 4, 1, 0] {
+        apply_tab(tab, &mut kind);
+        assert_ne!(kind, Kind::Image, "saved kind must never stick on image");
+        seen.push(toolbar_kind(tab, kind));
+    }
+    assert_eq!(
+        seen,
+        [Kind::Video, Kind::Video, Kind::Audio, Kind::Image, Kind::Audio, Kind::Video, Kind::Video]
+    );
+
+    let (mut tab, mut kind) = (0, Kind::Video);
+    apply_toolbar_kind(&mut tab, &mut kind, "image");
+    assert_eq!((tab, kind, toolbar_kind(tab, kind)), (3, Kind::Video, Kind::Image));
+    tab = 4;
+    assert_eq!(toolbar_kind(tab, kind), Kind::Video);
+
+    tab = 3;
+    apply_toolbar_kind(&mut tab, &mut kind, "video");
+    assert_eq!((tab, kind), (1, Kind::Video));
+    tab = 3;
+    apply_toolbar_kind(&mut tab, &mut kind, "audio");
+    assert_eq!((tab, kind), (2, Kind::Audio));
+}
+
+#[test]
+fn kinds_heal_and_files_are_sorted_by_name() {
+    // "image" left the toolbar; a saved choice of it opens on video
+    assert_eq!(Kind::from_label("image"), Kind::Video);
+    assert_eq!(Kind::from_label("audio"), Kind::Audio);
+    for (name, kind) in [
+        ("a.aiff", Kind::Audio),
+        ("a.WV", Kind::Audio),
+        ("a.m4v", Kind::Video),
+        ("a.avi", Kind::Video),
+        ("a.jpg", Kind::Image),
+        ("a.pdf", Kind::File),
+    ] {
+        assert_eq!(Kind::of_file(name), kind, "{name}");
+    }
 }
 
 #[test]
@@ -253,7 +344,9 @@ pub struct Lupo {
     quality: &'static str,
     video_format: &'static str,
     audio_format: &'static str,
-    image_format: &'static str,
+    pub(crate) image_format: &'static str,
+    /// Bumped per menu id whenever a menu closes, so the next one opens fresh without clobbering siblings
+    menu_epochs: HashMap<&'static str, u64>,
     show_changelog: bool,
     /// The product tour's current step; `None` while it isn't running
     tour_step: Option<usize>,
@@ -262,6 +355,9 @@ pub struct Lupo {
     save_to: PathBuf,
     /// Drawn behind the app, under a veil set by `Settings::background_dim`
     background_image: Option<PathBuf>,
+    video_bg: Option<background::VideoBackground>,
+    video_frame: Option<Arc<gpui_kit::RenderImage>>,
+    video_frame_version: u64,
     /// Settings → advanced: connectors and Instagram, see `refresh_sites`
     sites: Vec<settings::Site>,
     /// The site whose sign-in window is open from Settings
@@ -322,6 +418,9 @@ impl Lupo {
         let mut this = Self {
             focus,
             background_image: saved.get("background_image").map(PathBuf::from).filter(|p| p.is_file()),
+            video_bg: None,
+            video_frame: None,
+            video_frame_version: 0,
             sites: Vec::new(),
             site_sign_in: None,
             setup: tools::Report::default(),
@@ -334,6 +433,7 @@ impl Lupo {
             one_click: saved.get("one_click").is_some_and(|v| v == "true"),
             kind: Kind::from_label(pick("kind", &KINDS, "video")),
             image_format: pick("image_format", &IMAGE_FORMATS, "original"),
+            menu_epochs: HashMap::new(),
             show_changelog: false,
             tour_step: None,
             toured: saved.get("toured").is_some_and(|v| v == "true"),
@@ -349,6 +449,7 @@ impl Lupo {
             pending: None,
             ytdlp_ready: false,
         };
+        this.sync_background(window, cx);
         this.refresh_sites();
         update::clean_up();
         let check = this.settings.update_ytdlp && std::env::var_os("LUPO_NO_UPDATE").is_none();
@@ -364,14 +465,19 @@ impl Lupo {
         });
         cx.spawn_in(window, async move |this, cx| {
             let (lupo, outcome) = setup.await;
-            this.update_in(cx, |this, _, cx| {
+            this.update_in(cx, |this, window, cx| {
                 if let update::Update::Installed(target) = &lupo {
                     update::restart(target);
                     cx.quit();
                     return;
                 }
                 this.ytdlp_ready = true;
+                let retry_video = this.video_frame.is_none() && outcome.installed.contains(&"ffmpeg");
                 this.setup_finished(lupo, outcome);
+                if retry_video {
+                    this.video_bg = None;
+                }
+                this.sync_background(window, cx);
                 this.pump();
                 cx.notify();
             })
@@ -391,7 +497,54 @@ impl Lupo {
             }
         })
         .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(has_video) = this.update_in(cx, |this, window, cx| {
+                let Some(bg) = &this.video_bg else {
+                    return false;
+                };
+                bg.set_active(window.is_window_active() && !cx.reduce_motion());
+                if let Some(frame) = bg.take_if_newer(&mut this.video_frame_version) {
+                    if let Some(old) = this.video_frame.replace(frame) {
+                        let _ = window.drop_image(old);
+                    }
+                    cx.notify();
+                }
+                true
+            }) {
+                cx.background_executor().timer(Duration::from_millis(if has_video { 40 } else { 250 })).await;
+            }
+        })
+        .detach();
         this
+    }
+
+    pub(crate) fn menu_epoch(&self, id: &'static str) -> u64 {
+        self.menu_epochs.get(id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn bump_menu(&mut self, id: &'static str) {
+        let entry = self.menu_epochs.entry(id).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    pub(crate) fn sync_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let video = self.background_image.as_ref().filter(|p| p.is_file() && background::is_video(p));
+        if let Some(path) = video
+            && self.video_bg.as_ref().is_some_and(|bg| bg.path() == path)
+        {
+            return;
+        }
+
+        self.video_bg = None;
+        if let Some(old) = self.video_frame.take() {
+            let _ = window.drop_image(old);
+        }
+        self.video_frame_version = 0;
+        if let Some(path) = video {
+            let bg = background::VideoBackground::start(path.clone());
+            bg.set_active(window.is_window_active() && !cx.reduce_motion());
+            self.video_bg = Some(bg);
+        }
     }
 
     fn visible(&self) -> impl Iterator<Item = (usize, &Item)> {
@@ -417,19 +570,22 @@ impl Lupo {
         let mut news = Vec::new();
         for item in self.items.iter_mut().filter(|i| i.child.is_some() && !i.reported) {
             changed = true;
+            {
+                // A link can turn out to hold a picture or a plain file after the row was added
+                let job = item.job.lock().unwrap();
+                if job.photo {
+                    item.kind = Kind::Image;
+                } else if let State::Done(path) = &job.state
+                    && (job.direct_file || matches!(item.task.engine, EngineKind::Direct | EngineKind::Connector) || item.kind == Kind::File)
+                {
+                    item.kind = Kind::of_file(&path.to_string_lossy());
+                }
+            }
             if !item.finished() {
                 continue;
             }
             item.reported = true;
             let job = item.job.lock().unwrap();
-            // A link can turn out to hold a picture after the row was added
-            if job.photo {
-                item.kind = Kind::Image;
-            } else if item.kind == Kind::Image
-                && let State::Done(path) = &job.state
-            {
-                item.kind = Kind::of_file(&path.to_string_lossy());
-            }
             let title = if job.title.is_empty() { item.task.url.clone() } else { job.title.clone() };
             if let (State::Done(path), "show in folder") = (&job.state, self.settings.after_download) {
                 reveal(path);
@@ -507,7 +663,7 @@ impl Lupo {
         }
         let audio = kind == Kind::Audio;
         let format = if audio { self.audio_format } else { self.video_format };
-        let engine = extra.engine.unwrap_or_else(|| download::engine_for(&url, kind == Kind::Image, audio, format));
+        let engine = extra.engine.unwrap_or_else(|| download::engine_for(&url, audio, format));
         let kind = match engine {
             EngineKind::Image => Kind::Image,
             EngineKind::Direct => Kind::of_file(&url),
@@ -564,6 +720,17 @@ impl Lupo {
                 reported: false,
             },
         );
+        // A new row hidden by the current tab would look like nothing happened
+        let visible_in_tab = match self.tab {
+            1 => self.items[0].kind == Kind::Video,
+            2 => self.items[0].kind == Kind::Audio,
+            3 => self.items[0].kind == Kind::Image,
+            4 => self.items[0].playlist.is_some(),
+            _ => true,
+        };
+        if !visible_in_tab {
+            self.tab = 0;
+        }
         self.pump();
     }
 
@@ -592,7 +759,7 @@ impl Lupo {
         self.notify(false, Mark::Info, t("reading the playlist…"), "");
         let (cookies, ip, limit) = (self.settings.cookies_from, self.settings.ip_version, self.settings.gallery_items());
         // Read as a playlist even in image mode, so each entry's picture is saved, not the page's
-        let fetch = cx.background_executor().spawn(async move { download::lookup(&url, cookies, false, ip, limit).map(|f| (url, f)) });
+        let fetch = cx.background_executor().spawn(async move { download::lookup(&url, cookies, ip, limit).map(|f| (url, f)) });
         cx.spawn_in(window, async move |this, cx| {
             let result = fetch.await;
             this.update_in(cx, |this, _, cx| {
@@ -800,10 +967,13 @@ pub(crate) fn picker(
     current: &'static str,
     view: WeakEntity<Lupo>,
     apply: fn(&mut Lupo, &'static str),
+    epoch: u64,
     cx: &App,
 ) -> impl IntoElement {
     let muted = cx.theme().muted_foreground;
-    Button::new(id)
+    let closed = view.clone();
+    // A new id per value and per close: the toolkit caches the menu under the button's id
+    Button::new(SharedString::from(format!("{id}:{current}:{epoch}")))
         .ghost()
         .small()
         .dropdown_caret(true)
@@ -827,6 +997,15 @@ pub(crate) fn picker(
                 );
             }
             menu
+        })
+        .on_open_change(move |open, _, cx| {
+            if !*open {
+                closed.update(cx, |this, cx| {
+                    this.bump_menu(id);
+                    cx.notify();
+                })
+                .ok();
+            }
         })
 }
 
@@ -855,10 +1034,11 @@ fn time_left(seconds: f64) -> String {
 impl Lupo {
     fn toolbar(&self, cx: &mut Context<Self>) -> Div {
         let view = cx.entity().downgrade();
-        let (formats, format): (&'static [&'static str], _) = match self.kind {
-            Kind::Audio => (&AUDIO_FORMATS, self.audio_format),
-            Kind::Image => (&IMAGE_FORMATS, self.image_format),
-            Kind::Video | Kind::File => (&VIDEO_FORMATS, self.video_format),
+        let shown_kind = toolbar_kind(self.tab, self.kind);
+        let (formats, format, format_id): (&'static [&'static str], _, &'static str) = match shown_kind {
+            Kind::Audio => (&AUDIO_FORMATS, self.audio_format, "format-audio"),
+            Kind::Image => (&IMAGE_FORMATS, self.image_format, "format-image"),
+            _ => (&VIDEO_FORMATS, self.video_format, "format-video"),
         };
         div()
             .flex()
@@ -892,14 +1072,15 @@ impl Lupo {
                 bar.child(picker(
                     "kind",
                     "download",
-                    self.kind.label().into(),
-                    &KINDS,
-                    self.kind.label(),
+                    shown_kind.label().into(),
+                    &TOOLBAR_KINDS,
+                    shown_kind.label(),
                     view.clone(),
-                    |this, v| this.kind = Kind::from_label(v),
+                    |this, v| apply_toolbar_kind(&mut this.tab, &mut this.kind, v),
+                    self.menu_epoch("kind"),
                     cx,
                 ))
-                .when(self.kind == Kind::Video, |bar| {
+                .when(shown_kind == Kind::Video, |bar| {
                     bar.child(picker(
                         "quality",
                         "quality",
@@ -908,21 +1089,23 @@ impl Lupo {
                         self.quality,
                         view.clone(),
                         |this, v| this.quality = v,
+                        self.menu_epoch("quality"),
                         cx,
                     ))
                 })
                 .child(picker(
-                    "format",
+                    format_id,
                     "format",
                     format.into(),
                     formats,
                     format,
                     view.clone(),
-                    |this, v| match this.kind {
+                    |this, v| match toolbar_kind(this.tab, this.kind) {
                         Kind::Audio => this.audio_format = v,
                         Kind::Image => this.image_format = v,
-                        Kind::Video | Kind::File => this.video_format = v,
+                        _ => this.video_format = v,
                     },
+                    self.menu_epoch(format_id),
                     cx,
                 ))
             })
@@ -1257,6 +1440,9 @@ impl Lupo {
                             .selected_index(self.tab)
                             .on_click(cx.listener(|this, ix: &usize, _, cx| {
                                 this.tab = *ix;
+                                if apply_tab(*ix, &mut this.kind) {
+                                    this.save();
+                                }
                                 cx.notify();
                             }))
                             .children(TABS.iter().map(|&name| Tab::new().label(t(name)))),
@@ -1277,7 +1463,7 @@ impl Lupo {
                             .w(px(180.))
                             .ml_2(),
                     )
-                    .child(picker("sort", "sort", self.sort.into(), &SORTS, self.sort, cx.entity().downgrade(), |this, v| this.sort = v, cx)),
+                    .child(picker("sort", "sort", self.sort.into(), &SORTS, self.sort, cx.entity().downgrade(), |this, v| this.sort = v, self.menu_epoch("sort"), cx)),
             )
             .child(
                 div()
@@ -1441,6 +1627,16 @@ impl Render for Lupo {
         let changelog = self.show_changelog.then(|| self.changelog_modal(cx));
         let cards = self.cards(cx);
         let wallpaper = self.background_image.clone().filter(|p| p.is_file());
+        let wallpaper = wallpaper.and_then(|path| {
+            if background::is_video(&path) {
+                self.video_frame.clone().map(|frame| {
+                    img(gpui_kit::ImageSource::Render(frame)).size_full().object_fit(ObjectFit::Cover).into_any_element()
+                })
+            } else {
+                let id = SharedString::from(format!("wallpaper:{}", path.display()));
+                Some(img(path).id(id).size_full().object_fit(ObjectFit::Cover).into_any_element())
+            }
+        });
         let veil = cx.theme().background.opacity(settings::veil(self.settings.background_dim, cx.theme().is_dark()));
         div()
             .track_focus(&self.focus)
@@ -1470,9 +1666,9 @@ impl Render for Lupo {
             .flex()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            // The picture, then the veil that keeps text readable; dialogs and cards stay opaque
-            .when_some(wallpaper, |root, path| {
-                root.child(div().absolute().inset_0().overflow_hidden().child(img(path).size_full().object_fit(ObjectFit::Cover)))
+            // The veil keeps text readable over the wallpaper.
+            .when_some(wallpaper, |root, image| {
+                root.child(div().absolute().inset_0().overflow_hidden().child(image))
                     .child(div().absolute().inset_0().bg(veil))
             })
             .child(div().flex_1().min_w_0().flex().flex_col().child(title_bar).child(div().flex_1().min_h_0().child(page)))

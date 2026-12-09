@@ -7,7 +7,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 
 use crate::{
@@ -108,8 +108,6 @@ impl Default for Settings {
 const SECTIONS: [&str; 4] = ["general", "downloads", "metadata", "advanced"];
 
 const BG_DIMS: [&str; 4] = ["subtle", "medium", "strong", "clear"];
-/// What a background image can be
-const PICTURES: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 const FILENAMES: [&str; 4] = ["title", "uploader - title", "date - title", "title [id]"];
 const OVERWRITES: [&str; 3] = ["replace", "keep both", "skip"];
 const GALLERY_LIMITS: [&str; 4] = ["25", "50", "100", "300"];
@@ -142,10 +140,6 @@ pub fn veil(dim: &str, dark: bool) -> f32 {
         _ => (0.92, 0.94),
     };
     if dark { in_dark } else { in_light }
-}
-
-fn is_picture(path: &std::path::Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| PICTURES.iter().any(|p| e.eq_ignore_ascii_case(p)))
 }
 
 /// A path as one settings line: a line break would split it and could set other keys.
@@ -309,15 +303,82 @@ pub fn apply_theme(choice: &str, window: &mut Window, cx: &mut App) {
 
 type Apply = fn(&mut Lupo, &'static str, &mut Window, &mut Context<Lupo>);
 
+/// Two-dot palette preview shown beside each theme name.
+fn theme_swatch(name: &str) -> Div {
+    let (bg, primary, border) = themes::swatch(name);
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(div().size(px(12.)).rounded_full().border_1().border_color(rgb(border)).bg(rgb(bg)))
+        .child(div().size(px(8.)).rounded_full().bg(rgb(primary)))
+}
+
+/// Theme selector with live palette swatches on the button and inside the scrollable menu.
+fn theme_select(epoch: u64, current: &'static str, view: WeakEntity<Lupo>, apply: Apply) -> impl IntoElement {
+    let closed = view.clone();
+    Button::new(SharedString::from(format!("theme:{current}:{epoch}")))
+        .outline()
+        .dropdown_caret(true)
+        .min_w(px(180.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(theme_swatch(current))
+                .child(t(current).to_string()),
+        )
+        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+            for &choice in &THEMES {
+                let view = view.clone();
+                let label = t(choice).to_string();
+                menu = menu.item(
+                    PopupMenuItem::element(move |_, _| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(theme_swatch(choice))
+                            .child(label.clone())
+                    })
+                    .checked(choice == current)
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            apply(this, choice, window, cx);
+                            this.save();
+                            cx.notify();
+                        })
+                        .ok();
+                    }),
+                );
+            }
+            menu.scrollable(true).max_h(px(300.))
+        })
+        .on_open_change(move |open, _, cx| {
+            if !*open {
+                closed.update(cx, |this, cx| {
+                    this.bump_menu("theme");
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+}
+
 /// A bordered dropdown showing the current value.
 fn select(
+    epoch: u64,
     id: &'static str,
     choices: &'static [&'static str],
     current: &'static str,
     view: WeakEntity<Lupo>,
     apply: Apply,
 ) -> impl IntoElement {
-    Button::new(id)
+    let closed = view.clone();
+    // A new id per value and per close: the toolkit caches the menu under the button's id
+    Button::new(SharedString::from(format!("{id}:{current}:{epoch}")))
         .outline()
         .dropdown_caret(true)
         .label(t(current))
@@ -334,7 +395,17 @@ fn select(
                     .ok();
                 }));
             }
-            menu
+            // Long lists (themes, languages) scroll instead of running off the window
+            menu.when(choices.len() > 10, |menu| menu.scrollable(true).max_h(px(300.)))
+        })
+        .on_open_change(move |open, _, cx| {
+            if !*open {
+                closed.update(cx, |this, cx| {
+                    this.bump_menu(id);
+                    cx.notify();
+                })
+                .ok();
+            }
         })
 }
 
@@ -438,23 +509,24 @@ impl Lupo {
         .detach();
     }
 
-    fn choose_background(&mut self, cx: &mut Context<Self>) {
+    fn choose_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some(t("choose background").into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut files))) = picked.await
                 && let Some(file) = files.pop()
             {
-                this.update(cx, |this, cx| {
-                    if is_picture(&file) {
+                this.update_in(cx, |this, window, cx| {
+                    if crate::background::is_supported(&file) {
                         this.background_image = Some(file);
+                        this.sync_background(window, cx);
                         this.save();
                     } else {
-                        this.notify(false, Mark::Warning, t("that file isn't a supported picture"), "");
+                        this.notify(false, Mark::Warning, t("that file isn't a supported image, gif or video"), "");
                     }
                     cx.notify();
                 })
@@ -484,19 +556,21 @@ impl Lupo {
                     .truncate()
                     .child(name),
             )
-            .child(Button::new("background-choose").outline().icon(Lucide::Image).label(t("choose")).on_click(cx.listener(|this, _, _, cx| this.choose_background(cx))))
+            .child(Button::new("background-choose").outline().icon(Lucide::Image).label(t("choose")).on_click(cx.listener(|this, _, window, cx| this.choose_background(window, cx))))
             .when(set, |row| {
-                row.child(Button::new("background-remove").ghost().label(t("remove image")).on_click(cx.listener(|this, _, _, cx| {
+                row.child(Button::new("background-remove").ghost().label(t("remove background")).on_click(cx.listener(|this, _, window, cx| {
                     this.background_image = None;
+                    this.sync_background(window, cx);
                     this.save();
                     cx.notify();
                 })))
             });
         let view = cx.entity().downgrade();
+        let epoch = self.menu_epoch("background-dim");
         let control = div().w_full().flex().flex_col().items_start().gap_2().child(row.w_full()).when(set, |col| {
-            col.child(select("background-dim", &BG_DIMS, self.settings.background_dim, view, |this, v, _, _| this.settings.background_dim = v))
+            col.child(select(epoch, "background-dim", &BG_DIMS, self.settings.background_dim, view, |this, v, _, _| this.settings.background_dim = v))
         });
-        field(t("background image"), t("shown behind the app. pick how much of it shows through."), control, cx)
+        field(t("background"), t("image, gif or video shown behind the app. pick how much of it shows through."), control, cx)
     }
 
     fn connectors_field(&self, cx: &mut Context<Self>) -> Div {
@@ -622,13 +696,16 @@ impl Lupo {
         let background = (self.section == 0).then(|| self.background_field(cx));
         let connectors = (self.section == 3).then(|| self.connectors_field(cx));
         let s = &self.settings;
+        let pick_field = |id: &'static str, choices: &'static [&'static str], current: &'static str, apply: Apply| {
+            select(self.menu_epoch(id), id, choices, current, view.clone(), apply)
+        };
         match self.section {
             0 => (
                 column()
                     .child(field(
                         t("language"),
                         t("the app's language. video titles stay as the site wrote them."),
-                        select("language", &LANGUAGES, s.language, view.clone(), |this, v, window, cx| {
+                        pick_field("language", &LANGUAGES, s.language, |this, v, window, cx| {
                             this.settings.language = v;
                             this.apply_language(window, cx);
                         }),
@@ -637,7 +714,7 @@ impl Lupo {
                     .child(field(
                         t("theme"),
                         t("auto follows your computer's light or dark mode."),
-                        select("theme", &THEMES, s.theme, view.clone(), |this, v, window, cx| {
+                        theme_select(self.menu_epoch("theme"), s.theme, view.clone(), |this, v, window, cx| {
                             this.settings.theme = v;
                             apply_theme(v, window, cx);
                         }),
@@ -691,20 +768,20 @@ impl Lupo {
                             .flex_col()
                             .items_start()
                             .gap_2()
-                            .child(select("filename", &FILENAMES, s.filename, view.clone(), |this, v, _, _| this.settings.filename = v))
+                            .child(pick_field("filename", &FILENAMES, s.filename, |this, v, _, _| this.settings.filename = v))
                             .child(self.filename_preview(cx)),
                         cx,
                     ))
                     .child(field(
                         t("when file exists"),
                         t("what happens when the folder already has a file with the same name."),
-                        select("overwrite", &OVERWRITES, s.overwrite_mode, view.clone(), |this, v, _, _| this.settings.overwrite_mode = v),
+                        pick_field("overwrite", &OVERWRITES, s.overwrite_mode, |this, v, _, _| this.settings.overwrite_mode = v),
                         cx,
                     ))
                     .child(field(
                         t("when a download finishes"),
                         t("show in folder opens the file's folder with the file selected."),
-                        select("after", &AFTER, s.after_download, view.clone(), |this, v, _, _| this.settings.after_download = v),
+                        pick_field("after", &AFTER, s.after_download, |this, v, _, _| this.settings.after_download = v),
                         cx,
                     ))
                     .child(toggle("notify", t("notify me when a download finishes"), s.notify, view.clone(), |this, on| this.settings.notify = on))
@@ -715,7 +792,7 @@ impl Lupo {
                     .child(field(
                         t("video codec"),
                         t("h264 plays everywhere (youtube offers it up to 1080p). h265 makes smaller files. av1 gives the best quality per size. vp9 is close to av1. if a video isn't offered in your codec, the next one is used."),
-                        select("codec", &CODECS, s.codec, view.clone(), |this, v, _, _| this.settings.codec = v),
+                        pick_field("codec", &CODECS, s.codec, |this, v, _, _| this.settings.codec = v),
                         cx,
                     ))
                     .child(field(
@@ -727,20 +804,26 @@ impl Lupo {
                     .child(field(
                         t("subtitles"),
                         t("embeds the uploader's subtitles in this language, if the video has them."),
-                        select("subtitles", &SUBTITLES, s.subtitles, view.clone(), |this, v, _, _| this.settings.subtitles = v),
+                        pick_field("subtitles", &SUBTITLES, s.subtitles, |this, v, _, _| this.settings.subtitles = v),
                         cx,
                     ))
                     .child(field(
                         t("max gallery items"),
                         t("the most pictures lupo reads from one gallery link."),
-                        select("gallery-limit", &GALLERY_LIMITS, s.gallery_limit, view.clone(), |this, v, _, _| this.settings.gallery_limit = v),
+                        pick_field("gallery-limit", &GALLERY_LIMITS, s.gallery_limit, |this, v, _, _| this.settings.gallery_limit = v),
+                        cx,
+                    ))
+                    .child(field(
+                        t("image format"),
+                        t("used when saving pictures or galleries. original keeps the format the site sent."),
+                        pick_field("image-format", &crate::IMAGE_FORMATS, self.image_format, |this, v, _, _| this.image_format = v),
                         cx,
                     )),
                 column()
                     .child(field(
                         t("audio bitrate"),
                         t("used when converting to mp3, m4a or opus. a higher bitrate can't add detail the source doesn't have."),
-                        select("bitrate", &BITRATES, s.audio_bitrate, view.clone(), |this, v, _, _| this.settings.audio_bitrate = v),
+                        pick_field("bitrate", &BITRATES, s.audio_bitrate, |this, v, _, _| this.settings.audio_bitrate = v),
                         cx,
                     ))
                     .child(field(
@@ -752,7 +835,7 @@ impl Lupo {
                     .child(field(
                         t("sponsor segments"),
                         t("youtube only. paid promotions, self-promotion and subscribe reminders, from the community sponsorblock list."),
-                        select("sponsorblock", &SPONSOR, s.sponsorblock, view, |this, v, _, _| this.settings.sponsorblock = v),
+                        pick_field("sponsorblock", &SPONSOR, s.sponsorblock, |this, v, _, _| this.settings.sponsorblock = v),
                         cx,
                     )),
             ),
@@ -773,7 +856,7 @@ impl Lupo {
                     .child(field(
                         t("file date"),
                         t("the date your file browser shows for the file."),
-                        select("file-date", &DATES, s.file_date, view.clone(), |this, v, _, _| this.settings.file_date = v),
+                        pick_field("file-date", &DATES, s.file_date, |this, v, _, _| this.settings.file_date = v),
                         cx,
                     ))
                     .child(field(
@@ -788,19 +871,19 @@ impl Lupo {
                     .child(field(
                         t("downloads at once"),
                         t("more at once can be faster, but youtube may block your connection for a while if you go too high."),
-                        select("simultaneous", &SIMULTANEOUS, s.simultaneous, view.clone(), |this, v, _, _| this.settings.simultaneous = v),
+                        pick_field("simultaneous", &SIMULTANEOUS, s.simultaneous, |this, v, _, _| this.settings.simultaneous = v),
                         cx,
                     ))
                     .child(field(
                         t("sign-in cookies"),
                         t("uses your browser's logged-in cookies, so private, age-restricted and members-only videos work. they never leave this computer."),
-                        select("cookies", &BROWSERS, s.cookies_from, view.clone(), |this, v, _, _| this.settings.cookies_from = v),
+                        pick_field("cookies", &BROWSERS, s.cookies_from, |this, v, _, _| this.settings.cookies_from = v),
                         cx,
                     ))
                     .child(field(
                         t("speed limit"),
                         t("per download. leaves room for everything else on your connection."),
-                        select("speed", &LIMITS, s.speed_limit, view.clone(), |this, v, _, _| this.settings.speed_limit = v),
+                        pick_field("speed", &LIMITS, s.speed_limit, |this, v, _, _| this.settings.speed_limit = v),
                         cx,
                     ))
                     .child(field(
@@ -818,13 +901,13 @@ impl Lupo {
                     .child(field(
                         t("parts at once"),
                         t("for sites that send video in small parts. more parts can make those downloads faster."),
-                        select("fragments", &FRAGMENTS, s.fragments, view.clone(), |this, v, _, _| this.settings.fragments = v),
+                        pick_field("fragments", &FRAGMENTS, s.fragments, |this, v, _, _| this.settings.fragments = v),
                         cx,
                     ))
                     .child(field(
                         t("connection"),
                         t("if youtube blocks your downloads, try forcing ipv4 or ipv6."),
-                        select("ip", &IPS, s.ip_version, view.clone(), |this, v, _, _| this.settings.ip_version = v),
+                        pick_field("ip", &IPS, s.ip_version, |this, v, _, _| this.settings.ip_version = v),
                         cx,
                     ))
                     .child(field(
@@ -877,6 +960,7 @@ impl Lupo {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.settings = Settings::default();
                         this.background_image = None;
+                        this.sync_background(window, cx);
                         apply_theme(this.settings.theme, window, cx);
                         this.apply_language(window, cx);
                         this.save();
@@ -1022,11 +1106,17 @@ mod tests {
 
     #[test]
     fn background_pictures() {
+        use crate::background::is_supported;
         use std::path::Path;
-        assert!(is_picture(Path::new("/a/Wall.JPeG")) && is_picture(Path::new("b.webp")));
-        assert!(!is_picture(Path::new("/a/clip.mp4")) && !is_picture(Path::new("/a/png")));
+        for name in ["/a/Wall.JPeG", "b.webp", "wall.gif", "wall.png", "wall.bmp", "clip.mp4", "clip.WebM", "clip.MOV", "clip.mkv", "clip.m4v", "clip.avi"] {
+            assert!(is_supported(Path::new(name)), "{name}");
+        }
+        for name in ["wall.txt", "wall.mp3", "/a/png"] {
+            assert!(!is_supported(Path::new(name)), "{name}");
+        }
         assert_eq!(one_line(Path::new("/a=b/w.png")), "/a=b/w.png");
         assert_eq!(one_line(Path::new("/a\ntheme=dark.png")), "");
+        assert_eq!(one_line(Path::new("/a\rtheme=dark.mp4")), "");
         // Each step shows more of the picture, and none hides it or the veil entirely
         for dark in [true, false] {
             let veils = BG_DIMS.map(|dim| veil(dim, dark));

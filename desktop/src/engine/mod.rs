@@ -221,28 +221,25 @@ impl CancelFlag {
     }
 }
 
-pub fn classify_url(url: &str, prefer_image: bool) -> EngineKind {
+pub fn classify_url(url: &str) -> EngineKind {
     let Ok(parsed) = web_url(url) else {
         return EngineKind::YtDlp;
     };
     let connectors =
         connector::connectors_dir().map_or_else(Vec::new, |dir| connector::load_connectors(&dir));
-    classify_loaded(&parsed, &connectors, prefer_image)
+    classify_loaded(&parsed, &connectors)
 }
 
-fn classify_loaded(
-    url: &Url,
-    connectors: &[connector::ConnectorManifest],
-    prefer_image: bool,
-) -> EngineKind {
+/// Decided by the link alone: a watch page is never read as a picture.
+fn classify_loaded(url: &Url, connectors: &[connector::ConnectorManifest]) -> EngineKind {
     if connector::match_url(connectors, url.as_str()).is_some() {
         EngineKind::Connector
     } else {
-        classify_media(url, prefer_image)
+        classify_media(url)
     }
 }
 
-fn classify_media(url: &Url, prefer_image: bool) -> EngineKind {
+fn classify_media(url: &Url) -> EngineKind {
     let path = url.path().to_ascii_lowercase();
     if path.ends_with(".m3u8") {
         EngineKind::Hls
@@ -256,8 +253,6 @@ fn classify_media(url: &Url, prefer_image: bool) -> EngineKind {
     .any(|ext| path.ends_with(ext))
     {
         EngineKind::Direct
-    } else if prefer_image {
-        EngineKind::Image
     } else {
         EngineKind::YtDlp
     }
@@ -1083,45 +1078,22 @@ mod tests {
 
     #[test]
     fn classifies_urls_using_the_path_and_host() {
-        for (raw, image, kind) in [
-            (
-                "https://example.com/INDEX.M3U8?token=z",
-                true,
-                EngineKind::Hls,
-            ),
-            (
-                "https://example.com/archive.tar.gz#file",
-                true,
-                EngineKind::Direct,
-            ),
-            ("http://example.com/a.MP4?x=.jpg", true, EngineKind::Direct),
-            ("https://example.com/a.jpeg", false, EngineKind::Image),
-            ("https://i.redd.it/a", false, EngineKind::Image),
-            (
-                "https://pbs.twimg.com/media/abc?format=jpg",
-                false,
-                EngineKind::Image,
-            ),
-            (
-                "https://www.pinterest.com/pin/123/",
-                false,
-                EngineKind::Image,
-            ),
-            (
-                "https://www.reddit.com/gallery/123",
-                false,
-                EngineKind::Image,
-            ),
-            ("https://i.redd.it.evil.test/a", false, EngineKind::YtDlp),
-            ("https://example.com/watch", true, EngineKind::Image),
-            ("https://example.com/watch", false, EngineKind::YtDlp),
-            ("file:///tmp/image.jpg", true, EngineKind::YtDlp),
-            ("http:example.com/a.mp4", true, EngineKind::YtDlp),
+        for (raw, kind) in [
+            ("https://example.com/INDEX.M3U8?token=z", EngineKind::Hls),
+            ("https://example.com/archive.tar.gz#file", EngineKind::Direct),
+            ("http://example.com/a.MP4?x=.jpg", EngineKind::Direct),
+            ("https://example.com/a.jpeg", EngineKind::Image),
+            ("https://i.redd.it/a", EngineKind::Image),
+            ("https://pbs.twimg.com/media/abc?format=jpg", EngineKind::Image),
+            ("https://www.pinterest.com/pin/123/", EngineKind::Image),
+            ("https://www.reddit.com/gallery/123", EngineKind::Image),
+            ("https://i.redd.it.evil.test/a", EngineKind::YtDlp),
+            ("https://example.com/watch", EngineKind::YtDlp),
+            ("https://www.youtube.com/watch?v=jNQXAC9IVRw", EngineKind::YtDlp),
+            ("file:///tmp/image.jpg", EngineKind::YtDlp),
+            ("http:example.com/a.mp4", EngineKind::YtDlp),
         ] {
-            let actual = web_url(raw).map_or_else(
-                |_| classify_url(raw, image),
-                |url| classify_loaded(&url, &[], image),
-            );
+            let actual = web_url(raw).map_or_else(|_| classify_url(raw), |url| classify_loaded(&url, &[]));
             assert_eq!(actual, kind, "{raw}");
         }
         let connector = serde_json::from_value(serde_json::json!({
@@ -1129,7 +1101,7 @@ mod tests {
         })).unwrap();
         let url = web_url("https://example.com/stream.m3u8").unwrap();
         assert_eq!(
-            classify_loaded(&url, &[connector], false),
+            classify_loaded(&url, &[connector]),
             EngineKind::Connector
         );
     }

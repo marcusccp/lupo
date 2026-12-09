@@ -11,13 +11,10 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 
-use crate::download::{DirectInfo, Fetched, ImageInfo, SignInTarget,browser_sign_in_and_lookup, loaded_connectors, lookup, sign_in_target};
+use crate::download::{DirectInfo, Fetched, ImageInfo, SignInTarget, browser_sign_in_and_lookup, loaded_connectors, lookup, sign_in_target};
 use crate::engine::{self, CancelFlag, EngineKind, browser, connector, image};
 use crate::i18n::{t, tf};
 use crate::{AUDIO_FORMATS, Extra, IMAGE_FORMATS, Kind, Lupo, QUALITIES, VIDEO_FORMATS, bytes, duration, height, modal, picker};
-
-/// A video can be saved whole or as its sound; pictures have no such choice.
-const VIDEO_KINDS: [&str; 2] = ["video", "audio"];
 
 pub struct Pending {
     pub url: String,
@@ -116,11 +113,11 @@ impl Lupo {
             sign_in_cancel: None,
             signing_in: false,
         });
-        let (cookies, ip, prefer_image) = (self.settings.cookies_from, self.settings.ip_version, self.kind == Kind::Image);
+        let (cookies, ip) = (self.settings.cookies_from, self.settings.ip_version);
         let limit = self.settings.gallery_items();
         let fetch = cx.background_executor().spawn({
             let url = url.clone();
-            async move { lookup(&url, cookies, prefer_image, ip, limit) }
+            async move { lookup(&url, cookies, ip, limit) }
         });
         cx.spawn(async move |this, cx| {
             let info = fetch.await;
@@ -175,9 +172,9 @@ impl Lupo {
         let Some(target) = p.target.clone() else { return };
         let cancel = CancelFlag::default();
         (p.sign_in_cancel, p.signing_in) = (Some(cancel.clone()), true);
-        let (url, prefer_image) = (p.url.clone(), p.kind == Kind::Image);
+        let url = p.url.clone();
         let flag = cancel.clone();
-        let fetch = cx.background_executor().spawn(async move { browser_sign_in_and_lookup(target, url, cookies, prefer_image, ip, limit, flag) });
+        let fetch = cx.background_executor().spawn(async move { browser_sign_in_and_lookup(target, url, cookies, ip, limit, flag) });
         cx.spawn(async move |this, cx| {
             let info = fetch.await;
             this.update(cx, |this, cx| {
@@ -329,7 +326,7 @@ impl Lupo {
                     "dialog-kind",
                     "download",
                     p.kind.label().into(),
-                    &VIDEO_KINDS,
+                    &crate::KINDS,
                     p.kind.label(),
                     view.clone(),
                     |this, v| {
@@ -337,6 +334,7 @@ impl Lupo {
                             p.kind = Kind::from_label(v);
                         }
                     },
+                    self.menu_epoch("dialog-kind"),
                     cx,
                 ))
             })
@@ -354,12 +352,18 @@ impl Lupo {
                             p.height = height(v);
                         }
                     },
+                    self.menu_epoch("dialog-quality"),
                     cx,
                 ))
             })
             .when(!file, |o| {
+                let format_id = match p.kind {
+                    Kind::Audio => "dialog-format-audio",
+                    Kind::Image => "dialog-format-image",
+                    _ => "dialog-format-video",
+                };
                 o.child(picker(
-                    "dialog-format",
+                    format_id,
                     "format",
                     format.into(),
                     formats,
@@ -370,6 +374,7 @@ impl Lupo {
                         Some(Kind::Image) => this.image_format = v,
                         _ => this.video_format = v,
                     },
+                    self.menu_epoch(format_id),
                     cx,
                 ))
             })
@@ -560,7 +565,7 @@ impl Lupo {
     /// Queues what a lookup found. `picked` is the dialog's checklist; `None` takes everything.
     pub(crate) fn enqueue_fetched(&mut self, url: String, kind: Kind, height: Option<u32>, found: Fetched, picked: Option<Vec<bool>>) {
         // A connector link is read again when the download runs: its media links can expire
-        let connector = (engine::classify_url(&url, false) == EngineKind::Connector).then_some(EngineKind::Connector);
+        let connector = (engine::classify_url(&url) == EngineKind::Connector).then_some(EngineKind::Connector);
         let picked = |ix: usize| picked.as_ref().is_none_or(|p| p.get(ix) == Some(&true));
         match found {
             Fetched::Playlist(list) => {
@@ -576,9 +581,8 @@ impl Lupo {
                 let (url, engine, title) = match v.captured {
                     Some(stream) => (stream, Some(EngineKind::Hls), Some(v.title)),
                     None => {
-                        let stream = if engine::classify_url(&url, false) == EngineKind::Hls { EngineKind::Hls } else { EngineKind::YtDlp };
-                        // "image" on a video means its picture, which the link decides
-                        (url, connector.or((kind != Kind::Image).then_some(stream)), None)
+                        let stream = if engine::classify_url(&url) == EngineKind::Hls { EngineKind::Hls } else { EngineKind::YtDlp };
+                        (url, connector.or(Some(stream)), None)
                     }
                 };
                 let extra = Extra { thumb: v.thumb, info_json: v.info_json, engine, title, auth: v.auth };
