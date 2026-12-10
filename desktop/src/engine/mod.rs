@@ -16,9 +16,11 @@ use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -85,7 +87,7 @@ impl RequestAuth {
                 })
             })
         } else {
-            connector::host_allowed(url.as_str(), &self.allowed_domains)
+            connector::host_allowed_url(url, &self.allowed_domains)
         }
     }
 
@@ -144,18 +146,24 @@ impl RequestAuth {
         .map(|cookie| cookie.value.clone())
     }
 
+    #[cfg(test)]
     pub fn apply_to_request(
         &self,
         req: RequestBuilder,
         url: &Url,
         origin_was_https: bool,
     ) -> Result<RequestBuilder> {
-        if self.is_empty()
-            || origin_was_https && url.scheme() == "http"
-            || !self.allows_host(url)
-        {
+        if origin_was_https && url.scheme() == "http" || !self.sends_to(url) {
             return Ok(req);
         }
+        self.attach(req, url)
+    }
+
+    fn sends_to(&self, url: &Url) -> bool {
+        !self.is_empty() && self.allows_host(url)
+    }
+
+    fn attach(&self, req: RequestBuilder, url: &Url) -> Result<RequestBuilder> {
         let mut headers = self.validated_headers()?;
         if let Some(cookie) = cookies::cookie_header_for_url(
             &self.cookies,
@@ -225,14 +233,17 @@ pub fn classify_url(url: &str) -> EngineKind {
     let Ok(parsed) = web_url(url) else {
         return EngineKind::YtDlp;
     };
-    let connectors =
-        connector::connectors_dir().map_or_else(Vec::new, |dir| connector::load_connectors(&dir));
-    classify_loaded(&parsed, &connectors)
+    if let Some(dir) = connector::connectors_dir() {
+        let connectors = connector::load_connectors_cached_dir(&dir);
+        classify_loaded(&parsed, &connectors)
+    } else {
+        classify_media(&parsed)
+    }
 }
 
 /// Decided by the link alone: a watch page is never read as a picture.
 fn classify_loaded(url: &Url, connectors: &[connector::ConnectorManifest]) -> EngineKind {
-    if connector::match_url(connectors, url.as_str()).is_some() {
+    if connector::match_parsed_url(connectors, url).is_some() {
         EngineKind::Connector
     } else {
         classify_media(url)
@@ -258,7 +269,7 @@ fn classify_media(url: &Url) -> EngineKind {
     }
 }
 
-fn web_url(raw: &str) -> std::result::Result<Url, String> {
+pub(crate) fn web_url(raw: &str) -> std::result::Result<Url, String> {
     if !raw
         .split_once("://")
         .is_some_and(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
@@ -286,20 +297,6 @@ fn resolve(base: &Url, raw: &str) -> std::result::Result<Url, String> {
 
 /// A requested IP family binds the outgoing socket to that family. When using a system
 /// proxy, this selects the family for the connection to the proxy.
-#[allow(dead_code)] // Retain the original client API for existing callers.
-pub fn http_client(timeout_secs: u64, ip_version: &str) -> std::result::Result<Client, String> {
-    client_builder(timeout_secs, ip_version)
-        .redirect(Policy::custom(|attempt| {
-            if attempt.previous().len() >= 10 || !is_web(attempt.url()) {
-                attempt.error("HTTP redirect refused")
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()
-        .map_err(|e| e.to_string())
-}
-
 pub fn http_client_no_redirect(
     timeout_secs: u64,
     ip_version: &str,
@@ -322,6 +319,32 @@ pub(crate) fn send_with_auth(
     send_scoped(client, method, url, auth, extra_headers, None)
 }
 
+/// Request number `hop` of a redirect chain (0 is the first). `was_https` is set once any earlier
+/// request used HTTPS, and `downgraded` once one after it dropped to plain HTTP. Err when this
+/// request may not be sent at all, else whether the credentials go with it: only to allowed
+/// hosts, and never again after a downgrade.
+fn next_hop(
+    url: &Url,
+    hop: usize,
+    was_https: bool,
+    downgraded: bool,
+    auth: &RequestAuth,
+    redirect_domains: Option<&[String]>,
+) -> Result<bool> {
+    if hop > 10 {
+        return Err("HTTP redirect limit exceeded".into());
+    }
+    if !is_web(url) || !url.username().is_empty() || url.password().is_some() {
+        return Err("invalid HTTP request URL".into());
+    }
+    if let Some(domains) = redirect_domains
+        && (!connector::host_allowed_url(url, domains) || was_https && url.scheme() == "http")
+    {
+        return Err("connector redirect left its allowed domains or downgraded HTTPS".into());
+    }
+    Ok(!downgraded && auth.sends_to(url))
+}
+
 fn send_scoped(
     client: &Client,
     mut method: Method,
@@ -331,22 +354,13 @@ fn send_scoped(
     redirect_domains: Option<&[String]>,
 ) -> Result<(Response, Url)> {
     let mut current = url.clone();
-    let mut was_https = false;
-    for redirects in 0..=10 {
-        if !is_web(&current) || !current.username().is_empty() || current.password().is_some() {
-            return Err("invalid HTTP request URL".into());
+    let (mut was_https, mut downgraded) = (false, false);
+    for hop in 0.. {
+        downgraded |= was_https && current.scheme() == "http";
+        let mut req = client.request(method.clone(), current.clone());
+        if next_hop(&current, hop, was_https, downgraded, auth, redirect_domains)? {
+            req = auth.attach(req, &current)?;
         }
-        if let Some(domains) = redirect_domains
-            && (!connector::host_allowed(current.as_str(), domains)
-                || was_https && current.scheme() == "http")
-        {
-            return Err("connector redirect left its allowed domains or downgraded HTTPS".into());
-        }
-        let mut req = auth.apply_to_request(
-            client.request(method.clone(), current.clone()),
-            &current,
-            was_https,
-        )?;
         if let Some(extra) = extra_headers {
             let safe: HeaderMap = extra
                 .iter()
@@ -363,9 +377,6 @@ fn send_scoped(
         if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
             return Ok((response, current));
         }
-        if redirects == 10 {
-            return Err("HTTP redirect limit exceeded".into());
-        }
         let location = response
             .headers()
             .get(header::LOCATION)
@@ -377,7 +388,7 @@ fn send_scoped(
             method = Method::GET;
         }
     }
-    unreachable!("redirect loop returns at its limit")
+    unreachable!("next_hop ends the loop at its limit")
 }
 
 fn get_with_auth(client: &Client, url: &Url, auth: &RequestAuth) -> Result<Response> {
@@ -479,7 +490,7 @@ fn with_suffix(stem: &str, suffix: &str) -> String {
     let mut bytes = suffix.len();
     let short: String = stem
         .chars()
-        .take(150 - suffix.chars().count())
+        .take(150usize.saturating_sub(suffix.chars().count()))
         .take_while(|c| {
             bytes += c.len_utf8();
             bytes <= 240
@@ -597,11 +608,9 @@ pub fn deliver_file(source: &Path, dir: &Path, mode: &str) -> Option<PathBuf> {
     let dest = match place(source) {
         Ok(dest) => dest,
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-            let (staging, output) = scratch_file(dir).ok()?;
-            let placed = copy_to(source, output).and_then(|()| place(&staging));
-            // Still there if the copy failed or the file already in `dir` was kept
-            let _ = fs::remove_file(&staging);
-            placed.ok()?
+            // Dropping `staging` removes it if the copy failed or the file in `dir` was kept
+            let (staging, output) = Scratch::create(dir).ok()?;
+            copy_to(source, output).and_then(|()| place(&staging.0)).ok()?
         }
         Err(_) => return None,
     };
@@ -611,16 +620,32 @@ pub fn deliver_file(source: &Path, dir: &Path, mode: &str) -> Option<PathBuf> {
     Some(dest)
 }
 
-fn scratch_file(dir: &Path) -> io::Result<(PathBuf, File)> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    loop {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".lupo-{}-{id}.tmp", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+/// A new file in `dir` that no other process can have open, readable only by this user on Unix
+/// (cookies pass through these). Removed on drop, unless it was renamed away first.
+pub(crate) struct Scratch(pub PathBuf);
+
+impl Scratch {
+    pub(crate) fn create(dir: &Path) -> io::Result<(Self, File)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(".lupo-{}-{id}.tmp", std::process::id()));
+            match options.open(&path) {
+                Ok(file) => return Ok((Self(path), file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
         }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -631,13 +656,113 @@ fn copy_to(source: &Path, mut output: File) -> io::Result<()> {
     output.sync_all()
 }
 
+/// Web pages, playlists and API answers are read whole; past this they are refused.
+pub(crate) const PAGE_MAX: u64 = 16 << 20;
+/// A picture or an encrypted stream piece is held in memory; past this it is refused.
+pub(crate) const MEDIA_MAX: u64 = 256 << 20;
+
+/// Reads a whole body, refusing one longer than `max` bytes, so a server that never stops sending
+/// can't use up the memory.
+pub(crate) fn read_capped(body: impl Read, max: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    body.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err("response is too large".into());
+    }
+    Ok(bytes)
+}
+
+fn read_text(body: impl Read) -> Result<String> {
+    Ok(String::from_utf8_lossy(&read_capped(body, PAGE_MAX)?).into_owned())
+}
+
+#[derive(Debug)]
+pub(crate) struct Ran {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Runs a program to its end with both pipes drained while it runs, so one that writes a lot
+/// can't stall on a full pipe. Fails with `TimedOut` past `timeout`, `Interrupted` once `cancel`
+/// is set (the program is killed either way), or when either output passes `cap` bytes.
+pub(crate) fn run_capped(
+    cmd: &mut Command,
+    timeout: Duration,
+    cap: u64,
+    cancel: Option<&CancelFlag>,
+) -> io::Result<Ran> {
+    fn drain(mut pipe: impl Read + Send + 'static, cap: u64) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = (&mut pipe).take(cap).read_to_end(&mut bytes).and_then(|_| {
+                // Keep reading past the cap so the program isn't blocked, then refuse the output
+                match io::copy(&mut pipe, &mut io::sink())? {
+                    0 => Ok(bytes),
+                    _ => Err(io::Error::other("program output too large")),
+                }
+            });
+            let _ = tx.send(read);
+        });
+        rx
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    let stdout = drain(child.stdout.take().expect("piped"), cap);
+    let stderr = drain(child.stderr.take().expect("piped"), cap);
+    let status = loop {
+        let stop = match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if cancel.is_some_and(CancelFlag::is_cancelled) => io::ErrorKind::Interrupted.into(),
+            Ok(None) if Instant::now() >= deadline => io::ErrorKind::TimedOut.into(),
+            Ok(None) => {
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(error) => error,
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(stop);
+    };
+    // A program it started can keep a pipe open after it exits
+    let receive = |pipe: mpsc::Receiver<io::Result<Vec<u8>>>| {
+        pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    };
+    Ok(Ran { status, stdout: receive(stdout)?, stderr: receive(stderr)? })
+}
+
+/// One native download: the link, where the file goes, and how the network may be used.
+/// `speed_limit` and `fragments` don't apply to pictures.
+#[derive(Default)]
+pub struct EngineRequest {
+    pub url: String,
+    pub title_hint: Option<String>,
+    pub dir: PathBuf,
+    pub temp: PathBuf,
+    pub speed_limit: Option<u64>,
+    pub fragments: usize,
+    pub ip_version: &'static str,
+    pub dedup: bool,
+    /// "replace", "keep both" or "skip"
+    pub overwrite_mode: &'static str,
+    pub auth: RequestAuth,
+    pub shared: Shared,
+    pub cancel: CancelFlag,
+}
+
 fn publish(source: &Path, dir: &Path, mode: &str, dedup: bool) -> Result<PathBuf> {
     // A skipped download leaves the user's file exactly as it is
     let kept = mode == "skip" && source.file_name().is_some_and(|name| dir.join(name).exists());
     let file = deliver_file(source, dir, mode).ok_or(crate::download::SAVE_FAILED)?;
-    if dedup && !kept && let Some(store) = dedup::content_store_dir() {
-        // The user's completed file stands if the store is unavailable or on another volume.
-        let _ = dedup::deduplicate_file(&store, &file);
+    if dedup && !kept {
+        dedup::share_space(&file);
     }
     Ok(file)
 }
@@ -683,23 +808,23 @@ fn start_job(
         if result.is_ok() {
             let _ = fs::remove_dir_all(temp);
         }
-        let mut p = shared.lock().unwrap();
-        (p.speed, p.eta) = (None, None);
-        if matches!(p.state, State::Paused | State::Stopped) {
-            return;
-        }
-        p.state = match result {
-            Ok((file, size)) => {
-                p.done = size as f64;
-                p.total = Some(p.done);
-                State::Done(file)
-            }
-            Err(_) if cancel.is_cancelled() => State::Stopped,
+        let (next, size) = match result {
+            Ok((file, size)) => (State::Done(file), Some(size)),
+            Err(_) if cancel.is_cancelled() => (State::Stopped, None),
             Err(error) => {
                 eprintln!("download: {error}");
-                State::Failed(crate::download::friendly_native(&error.to_string()))
+                (State::Failed(crate::download::friendly_native(&error.to_string())), None)
             }
         };
+        let mut p = shared.lock().unwrap();
+        (p.speed, p.eta) = (None, None);
+        if crate::download::replaces(&p.state, &next) {
+            if let Some(size) = size {
+                p.done = size as f64;
+                p.total = Some(p.done);
+            }
+            p.state = next;
+        }
     })
 }
 
@@ -848,9 +973,10 @@ mod tests {
         pub(super) fn new() -> Self {
             let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
             fs::create_dir_all(&base).unwrap();
-            let (path, file) = scratch_file(&base).unwrap();
+            let (scratch, file) = Scratch::create(&base).unwrap();
             drop(file);
-            fs::remove_file(&path).unwrap();
+            let path = scratch.0.clone();
+            drop(scratch);
             fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -959,6 +1085,7 @@ mod tests {
                 secure: false,
                 http_only: true,
                 expires: None,
+                host_only: false,
             }],
         )
     }
@@ -1112,19 +1239,127 @@ mod tests {
         assert_eq!(safe_filename("...", "../"), "download");
         assert_eq!(safe_filename("CON .png", "other"), "_CON .png");
         assert!(with_extension(&"🎵".repeat(180), "png").ends_with(".png"));
-        crate::check::cases(500, |r| {
-            let name = safe_filename(&r.string(300), &r.string(300));
+        // B-19: names built to break filesystems as well as random ones
+        crate::check::cases(5000, |r| {
+            let raw = if r.coin() { r.name() } else { r.string(300) };
+            let name = safe_filename(&raw, &r.name());
             assert!(!name.is_empty());
             assert_eq!(safe_filename(&name, "different"), name);
             assert_eq!(Path::new(&name).components().count(), 1);
-            assert!(
-                !name
-                    .chars()
-                    .any(|c| c.is_control() || r#"/\:*?"<>|"#.contains(c))
-            );
-            assert!(name.chars().count() <= 150);
-            assert!(name.len() <= 240);
+            assert!(!name.chars().any(|c| c.is_control()
+                || r#"/\:*?"<>|"#.contains(c)
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')));
+            assert!(name.chars().count() <= 150 && name.len() <= 240, "{name:?}");
+            assert!(!name.ends_with(['.', ' ']), "{name:?}");
+            let stem = name.split('.').next().unwrap().trim_end().to_ascii_uppercase();
+            let reserved = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
+                || (stem.len() == 4 && ["COM", "LPT"].iter().any(|p| stem.starts_with(p)) && stem.as_bytes()[3].is_ascii_digit());
+            assert!(!reserved, "{name:?}");
         });
+    }
+
+    /// I-46: a suffix longer than a whole name can't panic; the suffix is never cut.
+    #[test]
+    fn suffixes_never_underflow() {
+        crate::check::cases(1000, |r| {
+            let suffix = format!(" - {}", "9".repeat(r.below(400)));
+            let name = with_suffix(&r.name(), &suffix);
+            assert!(name.ends_with(&suffix));
+        });
+    }
+
+    /// B-29: redirects never carry credentials to another host, after a drop to plain HTTP, or
+    /// past ten hops, and a link with a user name in it is refused.
+    #[test]
+    fn redirect_hops_keep_credentials_in_scope() {
+        let auth = test_auth("a.com");
+        crate::check::cases(3000, |r| {
+            let (mut was_https, mut downgraded) = (false, false);
+            for hop in 0..1 + r.below(12) {
+                let scheme = *r.pick(&["http", "https"]);
+                let host = *r.pick(&["a.com", "sub.a.com", "evil.com", "a.com.evil.com", "user@a.com", "A.COM."]);
+                let port = *r.pick(&["", ":8443"]);
+                let url = Url::parse(&format!("{scheme}://{host}{port}/x")).unwrap();
+                downgraded |= was_https && scheme == "http";
+                let connector = r.coin().then_some(["a.com".to_string()]);
+                let decided = next_hop(&url, hop, was_https, downgraded, &auth, connector.as_ref().map(|c| c.as_slice()));
+                let in_scope = connector::host_allowed_str(url.host_str().unwrap(), &["a.com"]);
+                if hop > 10 || host.contains('@') {
+                    assert!(decided.is_err(), "{url} hop {hop}");
+                    return;
+                }
+                if connector.is_some() && (!in_scope || was_https && scheme == "http") {
+                    assert!(decided.is_err(), "{url}: connector redirect left its scope");
+                    return;
+                }
+                assert_eq!(decided.unwrap(), in_scope && !downgraded, "{url} https-before={was_https}");
+                was_https |= scheme == "https";
+            }
+        });
+    }
+
+    /// I-33: a file that was delivered ends Done, even if Pause was clicked as it finished.
+    #[test]
+    fn delivered_files_end_done_whatever_was_clicked() {
+        for state in [State::Paused, State::Stopped] {
+            let dir = TestDir::new();
+            let shared = Shared::default();
+            let (started, running) = std::sync::mpsc::channel();
+            let (release, proceed) = std::sync::mpsc::channel();
+            let file = dir.0.join("out.mp4");
+            let delivered = file.clone();
+            let handle = start_job(shared.clone(), CancelFlag::default(), dir.0.join("job"), move |_, _, _| {
+                started.send(()).unwrap();
+                proceed.recv().unwrap();
+                Ok((delivered, 7))
+            });
+            running.recv_timeout(Duration::from_secs(5)).unwrap();
+            shared.lock().unwrap().state = state;
+            release.send(()).unwrap();
+            handle.join().unwrap();
+            let job = shared.lock().unwrap();
+            assert!(matches!(&job.state, State::Done(f) if *f == file));
+            assert_eq!(job.total, Some(7.));
+        }
+    }
+
+    /// D-08, I-32: a program's output is read while it runs, so one writing more than a pipe holds
+    /// finishes; a hung one is killed at its deadline, a cancelled one at once.
+    #[cfg(unix)]
+    #[test]
+    fn programs_are_drained_capped_and_stopped() {
+        let sh = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            cmd
+        };
+        let started = Instant::now();
+        let ran = run_capped(&mut sh("head -c 300000 /dev/zero; printf done >&2"), Duration::from_secs(10), 1 << 20, None).unwrap();
+        assert!(ran.status.success() && started.elapsed() < Duration::from_secs(5));
+        assert_eq!((ran.stdout.len(), ran.stderr.as_slice()), (300_000, b"done".as_slice()));
+        let too_much = run_capped(&mut sh("head -c 5000 /dev/zero"), Duration::from_secs(10), 4096, None);
+        assert!(too_much.is_err());
+        let hung = run_capped(&mut sh("sleep 30"), Duration::from_millis(100), 1024, None).unwrap_err();
+        assert_eq!(hung.kind(), io::ErrorKind::TimedOut);
+        let cancel = CancelFlag::default();
+        cancel.cancel();
+        let stopped = run_capped(&mut sh("sleep 30"), Duration::from_secs(30), 1024, Some(&cancel)).unwrap_err();
+        assert_eq!(stopped.kind(), io::ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(8));
+    }
+
+    /// I-51: a body is read whole only up to its cap.
+    #[test]
+    fn bodies_are_read_up_to_their_cap() {
+        crate::check::cases(500, |r| {
+            let (len, cap) = (r.below(5000), r.below(5000) as u64);
+            let read = read_capped(io::repeat(7).take(len as u64), cap);
+            assert_eq!(read.is_ok(), len as u64 <= cap);
+            if let Ok(bytes) = read {
+                assert_eq!(bytes.len(), len);
+            }
+        });
+        assert!(read_capped(io::repeat(0), 1 << 20).is_err(), "an endless body ends");
     }
 
     #[test]

@@ -1,3 +1,13 @@
+## 0.19.2
+
+[+] Settings reorganized into five tabs (general, appearance, downloads, metadata and advanced) with themes grouped into system, light and dark
+[+] More video codec choices in Settings → downloads: auto, vp9.2, vp8, mpeg4 and theora
+[\~] Smaller app and installers across macOS, Windows and Linux
+[\~] Faster, lighter UI and background playback: video and animated GIF/WebP wallpapers now play smoothly at 24 fps even with Reduce Motion enabled, and pause cleanly in the background
+[\~] Duplicate file saving now keeps copies independent instead of linking edits across files, and cleans up unused copies automatically
+[\~] Improved sign-in cookies, stream resume, playlist folder names, theme contrast and multi-window safety
+[\~] Removed the resting corgi from the empty download list
+
 ## 0.19.1
 
 [+] Animated GIF, WebP and looping video backgrounds in Settings → general

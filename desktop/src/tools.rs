@@ -8,11 +8,14 @@
 
 use crate::i18n::{t, tf};
 use std::{
+    cell::Cell,
+    ffi::OsString,
     fs,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 /// What the setup is doing right now, for the tasks card. `None` while nothing is being downloaded.
@@ -118,17 +121,16 @@ pub fn fetch(url: &str, to: &Path) -> bool {
 /// (tests also allow file://, to install updates from a local archive).
 const CURL: [&str; 4] = ["-q", "-g", "--proto", if cfg!(test) { "=http,https,file" } else { "=http,https" }];
 
+fn fetch_args(url: &str, to: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = CURL.into_iter().chain(["-fSL", "-#", "--max-time", "600", "-o"]).map(Into::into).collect();
+    args.extend([to.into(), url.into()]);
+    args
+}
+
 /// curl's progress bar ("###   45.2%") is parsed for the percentage.
 pub fn fetch_with_progress(url: &str, to: &Path, progress: impl Fn(f32)) -> bool {
     // ponytail: curl ships with macOS, Windows 10+ and most Linux installs; swap for an HTTP crate if that bites
-    let Ok(mut child) = command("curl")
-        .args(CURL)
-        .args(["-fSL", "-#", "--max-time", "600", "-o"])
-        .arg(to)
-        .arg(url)
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
+    let Ok(mut child) = command("curl").args(fetch_args(url, to)).stderr(Stdio::piped()).spawn() else {
         return false;
     };
     let mut bar = child.stderr.take().unwrap();
@@ -220,23 +222,8 @@ fn ensure_in(dir: &Path, update: bool, r: &Report, system: &dyn Fn(&str) -> Opti
     let mut out = Outcome::default();
     // The extractors and Deno share the first step. ffmpeg has its own.
     let mut steps: [Vec<_>; 2] = Default::default();
-    for (tool, files, urls) in sources() {
-        let installed = files.iter().all(|f| find(&dir.join(tool), f).is_some());
-        // The unpacked yt-dlp build can't run `yt-dlp -U` ("not supported for unpackaged executables")
-        let newer = if installed && update && tool == "yt-dlp" { newer_ytdlp(dir) } else { None };
-        if installed && newer.is_none() {
-            continue;
-        }
-        if !installed {
-            let names: Vec<&str> = if tool == "yt-dlp" { vec!["yt-dlp"] } else { files.iter().map(|f| f.strip_suffix(EXE).unwrap_or(f)).collect() };
-            let found: Option<Vec<PathBuf>> = names.iter().map(|n| system(n)).collect();
-            if let Some(found) = found
-                && (tool != "yt-dlp" || !update || latest_ytdlp().is_none_or(|latest| version(&found[0]).as_deref() == Some(latest.as_str())))
-            {
-                continue;
-            }
-        }
-        steps[usize::from(tool == "ffmpeg")].push((tool, files, urls, newer));
+    for item in plan(dir, update, system) {
+        steps[usize::from(item.0 == "ffmpeg")].push(item);
     }
     let only_updates = steps.iter().flatten().all(|(.., newer)| newer.is_some());
     let title = if only_updates { "updating dependencies" } else { "setting up lupo" };
@@ -245,7 +232,7 @@ fn ensure_in(dir: &Path, update: bool, r: &Report, system: &dyn Fn(&str) -> Opti
     for (i, step) in pending.into_iter().enumerate() {
         let label = if count > 1 { format!(" ({}/{count})", i + 1) } else { String::new() };
         let total = step.iter().map(|(_, _, urls, _)| urls.len()).sum();
-        let mut progress = Step { r, title, label, done: 0, total };
+        let mut progress = Step::new(r, title, label, total);
         for (tool, files, urls, newer) in step {
             match install(dir, tool, &files, &urls, &mut progress) {
                 Ok(()) if newer.is_some() => out.updated_to = newer,
@@ -254,7 +241,7 @@ fn ensure_in(dir: &Path, update: bool, r: &Report, system: &dyn Fn(&str) -> Opti
             }
         }
     }
-    if needs_pip_gallery()
+    if needs_pip_gallery_for(OS, ARM)
         && find(&dir.join("gallery-dl"), "gallery-dl").is_none()
         && system("gallery-dl").is_none()
         && let Some(python) = pip_python(system)
@@ -269,10 +256,36 @@ fn ensure_in(dir: &Path, update: bool, r: &Report, system: &dyn Fn(&str) -> Opti
     out
 }
 
+type Planned = (&'static str, Vec<String>, Vec<String>, Option<String>);
+
+/// The tools to download, each with the version it updates to (None for a first install).
+fn plan(dir: &Path, update: bool, system: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<Planned> {
+    let mut planned = Vec::new();
+    for (tool, files, urls) in sources() {
+        let installed = files.iter().all(|f| find(&dir.join(tool), f).is_some());
+        // The unpacked yt-dlp build can't run `yt-dlp -U` ("not supported for unpackaged executables")
+        let newer = if installed && update && tool == "yt-dlp" { newer_ytdlp(dir) } else { None };
+        if installed && newer.is_none() {
+            continue;
+        }
+        if !installed {
+            let names: Vec<&str> = if tool == "yt-dlp" { vec!["yt-dlp"] } else { files.iter().map(|f| f.strip_suffix(EXE).unwrap_or(f)).collect() };
+            let found: Option<Vec<PathBuf>> = names.iter().map(|n| system(n)).collect();
+            // A system yt-dlp counts while no newer release is out (a nightly build is newer)
+            let current = |found: &[PathBuf]| latest_ytdlp().is_none_or(|latest| version(&found[0]).is_some_and(|v| !crate::update::newer(&latest, &v)));
+            if found.is_some_and(|found| tool != "yt-dlp" || !update || current(&found)) {
+                continue;
+            }
+        }
+        planned.push((tool, files, urls, newer));
+    }
+    planned
+}
+
 /// gdl-org/builds has no gallery-dl for Intel Macs or ARM Linux, and its Linux x64 build links
 /// against a newer glibc than Ubuntu 22.04 / Debian 12 have, so it won't start there.
-fn needs_pip_gallery() -> bool {
-    matches!((OS, ARM), ("macos", false) | ("linux", _))
+fn needs_pip_gallery_for(os: &str, arm: bool) -> bool {
+    matches!((os, arm), ("macos", false) | ("linux", _))
 }
 
 /// A Python that has pip. macOS's /usr/bin/python3 is only a stub until the command line tools
@@ -295,9 +308,14 @@ raise SystemExit(gallery_dl.main())
 /// The launcher starts the Python pip installed for. Opened from Finder, `env python3` would find
 /// macOS's stub first, which opens the command line tools' install window.
 fn pip_launcher(python: &Path) -> String {
-    // A #! line can't hold spaces
-    let python = python.to_str().filter(|p| !p.contains(char::is_whitespace)).unwrap_or("/usr/bin/env python3");
-    format!("#!{python}\n{PIP_LAUNCHER}")
+    let path = python.to_string_lossy();
+    if !path.contains(char::is_whitespace) {
+        return format!("#!{path}\n{PIP_LAUNCHER}");
+    }
+    // A #! line can't hold spaces, so a shell script starts that Python with the same few lines
+    let quoted = format!("'{}'", path.replace('\'', r"'\''"));
+    let script = PIP_LAUNCHER.replace("os.path.dirname(os.path.realpath(__file__))", "sys.argv.pop(1)").replace('\n', "; ");
+    format!("#!/bin/sh\nhere=$(cd \"$(dirname \"$0\")\" && pwd -P)\nexec {quoted} -c '{script}' \"$here\" \"$@\"\n")
 }
 
 /// Like `install`, but pip fetches the packages into Lupo's folder and a small script starts them.
@@ -341,26 +359,35 @@ struct Step<'a> {
     label: String,
     done: usize,
     total: usize,
+    /// The furthest the bar has been: curl restarting a download doesn't move it back
+    shown: Cell<f32>,
 }
 
 impl Step<'_> {
+    fn new<'a>(r: &'a Report, title: &'static str, label: String, total: usize) -> Step<'a> {
+        Step { r, title, label, done: 0, total, shown: Cell::new(0.) }
+    }
+
     /// `current` is how far the download in progress is, 0 to 100.
     fn show(&self, text: &str, current: f32) {
-        let percent = (self.done as f32 * 100. + current) / self.total as f32;
-        report(self.r, self.title, tf(text, &[&self.label]), percent);
+        let percent = ((self.done as f32 * 100. + current.clamp(0., 100.)) / self.total.max(1) as f32).clamp(0., 100.);
+        self.shown.set(self.shown.get().max(percent));
+        report(self.r, self.title, tf(text, &[&self.label]), self.shown.get());
     }
 }
 
-/// The latest release's version, when it isn't the installed one.
+/// `program --version`, or None if it doesn't answer within 30 s.
 fn version(program: &Path) -> Option<String> {
-    let out = command(program).arg("--version").output().ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let ran = crate::engine::run_capped(command(program).arg("--version"), Duration::from_secs(30), 1 << 20, None).ok()?;
+    ran.status.success().then(|| String::from_utf8_lossy(&ran.stdout).trim().to_string())
 }
 
+/// The latest release's version, when it is newer than the installed one. A nightly build ahead
+/// of the release is left alone.
 fn newer_ytdlp(dir: &Path) -> Option<String> {
     let current = version(&find(&dir.join("yt-dlp"), YTDLP)?)?;
     let latest = latest_ytdlp()?;
-    (latest != current).then_some(latest)
+    crate::update::newer(&latest, &current).then_some(latest)
 }
 
 /// GitHub answers /releases/latest with a redirect to /releases/tag/<version>.
@@ -463,7 +490,7 @@ fn unzip(archive: &Path, to: &Path) -> Option<()> {
         at += 46 + name_len + extra_len + comment_len;
 
         let rel = Path::new(name.trim_end_matches('/'));
-        if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        if rel.as_os_str().is_empty() || !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
             return None;
         }
         let path = to.join(rel);
@@ -479,8 +506,9 @@ fn unzip(archive: &Path, to: &Path) -> Option<()> {
         let bytes = match method {
             0 => data.to_vec(),
             8 => {
-                let mut out = Vec::with_capacity(size);
-                flate2::read::DeflateDecoder::new(data).read_to_end(&mut out).ok()?;
+                // At most one byte past the stated size: a deflate bomb is refused, not unpacked
+                let mut out = Vec::new();
+                flate2::read::DeflateDecoder::new(data).take(size as u64 + 1).read_to_end(&mut out).ok()?;
                 out
             }
             _ => return None,
@@ -503,13 +531,18 @@ fn unzip(archive: &Path, to: &Path) -> Option<()> {
     Some(())
 }
 
-/// Archives keep the programs in different subfolders.
+/// Archives keep the programs in different subfolders. Linked folders aren't followed and the
+/// search stops 6 folders down, so a link loop can't make it run forever.
 fn find(dir: &Path, file: &str) -> Option<PathBuf> {
-    let entries: Vec<_> = fs::read_dir(dir).ok()?.flatten().collect();
-    // Check this folder before descending (yt-dlp's _internal holds thousands of files)
-    entries.iter().find(|e| e.file_name() == file && e.path().is_file()).map(|e| e.path()).or_else(|| {
-        entries.iter().filter(|e| e.path().is_dir() && e.file_name() != "_internal").find_map(|e| find(&e.path(), file))
-    })
+    fn search(dir: &Path, file: &str, depth: usize) -> Option<PathBuf> {
+        let entries: Vec<_> = fs::read_dir(dir).ok()?.flatten().collect();
+        // Check this folder before descending (yt-dlp's _internal holds thousands of files)
+        entries.iter().find(|e| e.file_name() == file && e.path().is_file()).map(|e| e.path()).or_else(|| {
+            let real_dir = |e: &&fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir()) && e.file_name() != "_internal";
+            (depth > 0).then(|| entries.iter().filter(real_dir).find_map(|e| search(&e.path(), file, depth - 1))).flatten()
+        })
+    }
+    search(dir, file, 6)
 }
 
 #[cfg(test)]
@@ -525,7 +558,7 @@ mod tests {
     #[test]
     fn step_bar_only_moves_forward() {
         let r = Report::default();
-        let mut step = Step { r: &r, title: "setting up lupo", label: " (2/2)".into(), done: 0, total: 2 };
+        let mut step = Step::new(&r, "setting up lupo", " (2/2)".into(), 2);
         let percent = || r.lock().unwrap().as_ref().unwrap().percent;
         let mut last = 0.;
         for _ in 0..step.total {
@@ -713,7 +746,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let r = Report::default();
-        let mut step = Step { r: &r, title: "", label: String::new(), done: 0, total: 1 };
+        let mut step = Step::new(&r, "", String::new(), 1);
         assert!(install(&dir, "x", &["x".into()], &["http://127.0.0.1:9/nothing.zip".into()], &mut step).is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         fs::remove_dir_all(&dir).unwrap();
@@ -730,7 +763,7 @@ mod tests {
         let url = url::Url::from_file_path(raw).unwrap().to_string();
         let file = format!("gallery-dl{EXE}");
         let r = Report::default();
-        let mut step = Step { r: &r, title: "", label: String::new(), done: 0, total: 1 };
+        let mut step = Step::new(&r, "", String::new(), 1);
         install(&dir, "gallery-dl", std::slice::from_ref(&file), &[url], &mut step).unwrap();
         let installed = dir.join("gallery-dl").join(file);
         assert_eq!(fs::read(&installed).unwrap(), bytes);
@@ -775,7 +808,17 @@ printf 'def main():\n    print("from pkgs")\n    return 0\n' > "$2/gallery_dl/__
         let launcher = find(&dir.join("gallery-dl"), "gallery-dl").unwrap();
         assert_eq!(launcher, dir.join("gallery-dl/gallery-dl"));
         assert_eq!(fs::read_to_string(&launcher).unwrap(), format!("#!{}\n{PIP_LAUNCHER}", pip.display()));
-        assert!(pip_launcher(Path::new("/a b/python3")).starts_with("#!/usr/bin/env python3\n"));
+        // I-41: a Python whose path has a space runs through a shell line, never `env python3`
+        if let Some(python) = on_path("python3") {
+            let spaced = root.join("py 3");
+            fs::create_dir_all(&spaced).unwrap();
+            std::os::unix::fs::symlink(&python, spaced.join("python3")).unwrap();
+            let other = dir.join("gallery-dl/spaced");
+            fs::write(&other, pip_launcher(&spaced.join("python3"))).unwrap();
+            fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+            let out = Command::new(&other).arg("--version").output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "from pkgs\n", "{}", String::from_utf8_lossy(&out.stderr));
+        }
         assert_eq!(fs::metadata(&launcher).unwrap().permissions().mode() & 0o777, 0o755);
         assert!(dir.join("gallery-dl/pkgs/gallery_dl/__init__.py").is_file());
         // The stand-in can't run Python, so the computer's own runs the launcher's script
@@ -829,7 +872,7 @@ printf 'def main():\n    print("from pkgs")\n    return 0\n' > "$2/gallery_dl/__
         let sources = sources();
         let mut expected: Vec<_> = sources.iter().map(|(tool, _, _)| *tool).collect();
         expected.sort_by_key(|tool| *tool == "ffmpeg");
-        let pip_gallery = needs_pip_gallery() && pip_python(&|_| None).is_some();
+        let pip_gallery = needs_pip_gallery_for(OS, ARM) && pip_python(&|_| None).is_some();
         if pip_gallery {
             expected.push("gallery-dl");
         }
@@ -867,7 +910,7 @@ printf 'def main():\n    print("from pkgs")\n    return 0\n' > "$2/gallery_dl/__
         let (tool, files, urls) = sources().into_iter().next().unwrap();
         let old = urls[0].replace("latest/download", "download/2026.10.21");
         let r = Report::default();
-        let mut step = Step { r: &r, title: "setting up lupo", label: String::new(), done: 0, total: 1 };
+        let mut step = Step::new(&r, "setting up lupo", String::new(), 1);
         install(&dir, tool, &files, &[old], &mut step).unwrap();
         let version = |d: &Path| {
             let out = Command::new(find(&d.join("yt-dlp"), YTDLP).unwrap()).arg("--version").output().unwrap();
@@ -884,5 +927,165 @@ printf 'def main():\n    print("from pkgs")\n    return 0\n' > "$2/gallery_dl/__
         // Already current: no download
         assert_eq!(ensure_in(&dir, true, &r, &system), Outcome::default());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/lupo-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// B-06: gdl-org has no build that runs on Linux or Intel Macs, so those go through pip.
+    #[test]
+    fn pip_gallery_where_no_build_runs() {
+        crate::check::cases(50, |r| {
+            let (os, arm) = (*r.pick(&["macos", "linux", "win"]), r.coin());
+            assert_eq!(needs_pip_gallery_for(os, arm), os == "linux" || os == "macos" && !arm, "{os} {arm}");
+        });
+    }
+
+    /// B-10: curl's safety flags come first, and the link is the one last argument.
+    #[test]
+    fn curl_flags_lead_and_the_link_is_last() {
+        crate::check::cases(1000, |r| {
+            let (url, to) = (r.string(60), PathBuf::from(r.string(40)));
+            let args = fetch_args(&url, &to);
+            assert_eq!(args[..CURL.len()], CURL.map(OsString::from));
+            assert_eq!(args.last(), Some(&OsString::from(&url)));
+            let o = args.iter().position(|a| a == "-o").unwrap();
+            assert_eq!((args[o + 1].as_os_str(), o + 2), (to.as_os_str(), args.len() - 1));
+        });
+    }
+
+    /// B-14: no zip entry, however it is named, writes outside the folder it is unpacked into.
+    #[test]
+    fn zip_entries_stay_in_their_folder() {
+        let root = scratch("zip-confine");
+        let (base, archive) = (root.join("base"), root.join("a.zip"));
+        crate::check::cases(2000, |r| {
+            let names: Vec<String> = (0..1 + r.below(3))
+                .map(|_| {
+                    let segments: Vec<&str> = (0..1 + r.below(4)).map(|_| *r.pick(&["a", "b", "c.txt", "..", ".", ""])).collect();
+                    format!("{}{}", if r.below(5) == 0 { "/" } else { "" }, segments.join("/"))
+                })
+                .collect();
+            let entries: Vec<_> = names.iter().map(|n| (n.as_str(), &b"x"[..], 0o644, r.coin())).collect();
+            fs::write(&archive, zip_of(&entries)).unwrap();
+            let out = base.join("out");
+            let unpacked = unzip(&archive, &out);
+            let mut top: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+            top.sort();
+            assert!(top == ["a.zip"] || top == ["a.zip", "base"], "{names:?}: {top:?}");
+            if base.exists() {
+                assert!(fs::read_dir(&base).unwrap().all(|e| e.unwrap().file_name() == "out"), "{names:?}");
+            }
+            let name = &names[0];
+            let segments: Vec<&str> = name.split('/').collect();
+            let safe = !name.starts_with('/') && segments[0] != "." && name.trim_end_matches('/').rsplit('/').next() != Some(".") && !segments.contains(&"..") && segments.iter().any(|s| !s.is_empty());
+            if names.len() == 1 {
+                assert_eq!(unpacked.is_some(), safe, "{name:?}");
+                if safe && !name.ends_with('/') {
+                    assert_eq!(fs::read(out.join(Path::new(name).components().collect::<PathBuf>())).unwrap(), b"x");
+                }
+            }
+            let _ = fs::remove_dir_all(&base);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// I-23: an entry that inflates past its stated size is refused after one extra byte.
+    #[test]
+    fn deflate_bombs_are_refused() {
+        let root = scratch("zip-bomb");
+        let mut zip = zip_of(&[("big", &vec![0u8; 8 << 20], 0o644, true)]);
+        let central = zip.windows(4).position(|w| w == 0x0201_4b50u32.to_le_bytes()).unwrap();
+        zip[central + 24..central + 28].copy_from_slice(&1000u32.to_le_bytes());
+        fs::write(root.join("a.zip"), zip).unwrap();
+        assert!(unzip(&root.join("a.zip"), &root.join("out")).is_none());
+        assert!(!root.join("out/big").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// I-24: a linked folder pointing back up is not followed, and the search stops 6 folders down.
+    #[cfg(unix)]
+    #[test]
+    fn tool_search_ends_on_link_loops() {
+        let root = scratch("find-loop");
+        std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
+        assert_eq!(find(&root, "missing"), None);
+        let deep = |n: usize| root.join((0..n).map(|i| i.to_string()).collect::<Vec<_>>().join("/"));
+        for (n, found) in [(6, true), (7, false)] {
+            fs::create_dir_all(deep(n)).unwrap();
+            fs::write(deep(n).join(format!("x{n}")), "").unwrap();
+            assert_eq!(find(&root, &format!("x{n}")).is_some(), found, "{n} folders down");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// B-23, I-41: the launcher never asks `env` for python3, and keeps the Python's path
+    /// exactly, spaces and quotes included.
+    #[test]
+    fn launchers_name_their_python_exactly() {
+        crate::check::cases(500, |r| {
+            let python = format!("/{}", r.string(40).replace(['\0', '\n', '\r'], ""));
+            let launcher = pip_launcher(Path::new(&python));
+            assert!(!launcher.contains("/usr/bin/env"), "{python:?}");
+            let named = match launcher.strip_prefix("#!/bin/sh\n") {
+                Some(script) => {
+                    let quoted = script.split_once("exec '").unwrap().1.split_once("' -c '").unwrap().0;
+                    quoted.replace("'\\''", "'")
+                }
+                None => launcher.lines().next().unwrap().strip_prefix("#!").unwrap().to_string(),
+            };
+            assert_eq!(named, python);
+        });
+    }
+
+    /// B-31: with updates off, exactly the tools the computer lacks are downloaded (no network).
+    #[test]
+    fn plans_only_what_is_missing() {
+        let dir = scratch("plan");
+        let names = |tool: &str, files: &[String]| -> Vec<String> {
+            if tool == "yt-dlp" { vec!["yt-dlp".into()] } else { files.iter().map(|f| f.strip_suffix(EXE).unwrap_or(f).to_string()).collect() }
+        };
+        crate::check::cases(200, |r| {
+            let all: Vec<String> = sources().iter().flat_map(|(tool, files, _)| names(tool, files)).collect();
+            let present: Vec<String> = all.into_iter().filter(|_| r.coin()).collect();
+            let system = |n: &str| present.iter().any(|p| p == n).then(|| PathBuf::from(n));
+            let planned: Vec<&str> = plan(&dir, false, &system).into_iter().map(|p| p.0).collect();
+            let missing: Vec<&str> = sources().into_iter().filter(|(t, f, _)| names(t, f).iter().any(|n| !present.contains(n))).map(|s| s.0).collect();
+            assert_eq!(planned, missing, "{present:?}");
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// B-32: whatever curl reports, and in whatever order, the bar never moves back or past 100.
+    #[test]
+    fn step_bar_is_monotone_under_any_reports() {
+        crate::check::cases(3000, |r| {
+            let report = Report::default();
+            let mut step = Step::new(&report, "", String::new(), r.below(4));
+            let mut last = 0f32;
+            for _ in 0..r.below(20) {
+                if r.below(4) == 0 && step.done < step.total {
+                    step.done += 1;
+                }
+                step.show("{}", r.below(300) as f32 - 100. + if r.coin() { 0.5 } else { 0. });
+                let now = report.lock().unwrap().as_ref().unwrap().percent;
+                assert!(now >= last && (0. ..=100.).contains(&now), "{last} -> {now}");
+                last = now;
+            }
+        });
+    }
+
+    /// I-42: a nightly yt-dlp ahead of the release is kept; a dated release is compared as numbers.
+    #[test]
+    fn ytdlp_versions_only_move_forward() {
+        use crate::update::newer;
+        assert!(newer("2026.11.23", "2026.03.01") && newer("2026.11.23", "2025.12.31"));
+        assert!(!newer("2026.11.23", "2026.11.23") && !newer("2026.03.01", "2026.11.23"));
+        assert!(!newer("2026.11.23", "2026.11.23.123456"), "nightly is ahead");
+        assert!(!newer("2026.11.23", "") && !newer("", "2026.11.23"));
     }
 }

@@ -2,21 +2,16 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
-    io,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::{
-        LazyLock, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    thread,
+    fs, io,
+    path::PathBuf,
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use sha2::{Digest, Sha256};
 use url::Url;
 
-use super::{connector::host_allowed, web_url};
+use super::{Scratch, connector::host_allowed, run_capped, web_url};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StoredCookie {
@@ -27,19 +22,30 @@ pub struct StoredCookie {
     pub secure: bool,
     pub http_only: bool,
     pub expires: Option<i64>,
+    /// Sent to `domain` itself only, not to its subdomains. Files saved before this existed
+    /// read as false, which is how they were used.
+    #[serde(default)]
+    pub host_only: bool,
 }
 
 pub fn cookies_dir() -> Option<PathBuf> {
     Some(crate::settings::app_dir()?.join("cookies"))
 }
 
+/// A cookie file name for a site id or host. Names already safe ("instagram", "a.bc.com") stay as
+/// they are; anything else gets a hash of the original, so two ids never share a file.
 pub fn safe_site_id(id: &str) -> String {
-    let id: String = id
+    let clean: String = id
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .take(64)
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         .collect();
-    if id.is_empty() { "site".into() } else { id }
+    let clean = clean.trim_matches('.');
+    if !clean.is_empty() && clean == id && clean.len() <= 64 {
+        return clean.into();
+    }
+    let hash = &hex::encode(Sha256::digest(id))[..12];
+    let stem = &clean[..clean.len().min(48)];
+    if stem.is_empty() { format!("site-{hash}") } else { format!("{stem}-{hash}") }
 }
 
 fn cookie_path(site_id: &str) -> io::Result<PathBuf> {
@@ -48,49 +54,11 @@ fn cookie_path(site_id: &str) -> io::Result<PathBuf> {
     Ok(dir.join(format!("{}.json", safe_site_id(site_id))))
 }
 
-struct PrivateTemp(PathBuf);
-
-impl PrivateTemp {
-    fn create(dir: &Path) -> io::Result<(Self, File)> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        loop {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!(".lupo-cookies-{}-{id}.tmp", std::process::id()));
-            match options.open(&path) {
-                Ok(file) => {
-                    let temp = Self(path);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-                    }
-                    return Ok((temp, file));
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err),
-            }
-        }
-    }
-}
-
-impl Drop for PrivateTemp {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 pub fn save_site_cookies(site_id: &str, cookies: &[StoredCookie]) -> io::Result<PathBuf> {
     let path = cookie_path(site_id)?;
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir)?;
-    let (temp, mut file) = PrivateTemp::create(dir)?;
+    let (temp, mut file) = Scratch::create(dir)?;
     serde_json::to_writer(&mut file, cookies)?;
     file.sync_all()?;
     drop(file);
@@ -155,6 +123,7 @@ pub fn parse_netscape_cookies(text: &str) -> Vec<StoredCookie> {
                 secure,
                 http_only,
                 expires: (expires != 0).then_some(expires),
+                host_only: include_subdomains == "FALSE",
             })
         })
         .collect()
@@ -173,22 +142,22 @@ fn valid_at(cookie: &StoredCookie, now: i64) -> bool {
         .is_none_or(|expires| expires == 0 || expires > now)
 }
 
+/// "a.com", ".a.com" and "a.com." are one domain.
+fn bare_domain(domain: &str) -> String {
+    domain.trim_matches('.').to_ascii_lowercase()
+}
+
+/// Keeps the cookies the allowed sites use: their own and their parent domains'. A dotless
+/// domain ("com", "localhost") is a public suffix or a single machine, and is dropped.
 pub(super) fn retain_scoped(cookies: &mut Vec<StoredCookie>, allowed_domains: &[String]) {
     cookies.retain(|cookie| {
-        let domain = cookie
-            .domain
-            .trim_start_matches('.')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if domain.is_empty() {
+        let domain = bare_domain(&cookie.domain);
+        if !domain.contains('.') {
             return false;
         }
         host_allowed(&format!("https://{domain}/"), allowed_domains)
             || allowed_domains.iter().any(|allowed| {
-                allowed
-                    .trim()
-                    .trim_end_matches('.')
-                    .to_ascii_lowercase()
+                bare_domain(allowed.trim())
                     .strip_suffix(&domain)
                     .is_some_and(|prefix| prefix.ends_with('.'))
             })
@@ -208,14 +177,15 @@ pub(super) fn matching_cookies<'a>(
     let mut matching: Vec<_> = cookies
         .iter()
         .filter(|cookie| {
-            let domain = cookie.domain.trim_start_matches('.').to_ascii_lowercase();
+            let domain = bare_domain(&cookie.domain);
             let path = if cookie.path.is_empty() {
                 "/"
             } else {
                 &cookie.path
             };
             !domain.is_empty()
-                && (host == domain || host.strip_suffix(&domain).is_some_and(|p| p.ends_with('.')))
+                && (host == domain
+                    || !cookie.host_only && host.strip_suffix(&domain).is_some_and(|p| p.ends_with('.')))
                 && (url.path() == path
                     || url
                         .path()
@@ -283,41 +253,23 @@ pub fn load_browser_cookies(browser: &str, target_url: &str) -> Vec<StoredCookie
 }
 
 fn export_cookies(browser: &str, target_url: &str) -> Option<Vec<StoredCookie>> {
-    let temp = crate::download::info_dir()
+    let (temp, file) = crate::download::info_dir()
         .and_then(|dir| {
             fs::create_dir_all(&dir).ok()?;
-            PrivateTemp::create(&dir).ok()
+            Scratch::create(&dir).ok()
         })
-        .or_else(|| PrivateTemp::create(&std::env::temp_dir()).ok())?;
-    let (temp, file) = temp;
+        .or_else(|| Scratch::create(&std::env::temp_dir()).ok())?;
     drop(file);
-    let mut child = crate::tools::ytdlp()
-        .args(["--cookies-from-browser", browser, "--cookies"])
-        .arg(&temp.0)
-        .args([
-            "--skip-download",
-            "--no-playlist",
-            "--quiet",
-            "--",
-            target_url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    run_capped(
+        crate::tools::ytdlp()
+            .args(["--cookies-from-browser", browser, "--cookies"])
+            .arg(&temp.0)
+            .args(["--skip-download", "--no-playlist", "--quiet", "--", target_url]),
+        Duration::from_secs(15),
+        1 << 20,
+        None,
+    )
+    .ok()?;
     Some(parse_netscape_cookies(&fs::read_to_string(&temp.0).ok()?))
 }
 
@@ -359,11 +311,8 @@ mod tests {
                 99,
                 Some("private=y; session=y"),
             ),
-            (
-                "https://media.example.test/account/sub",
-                99,
-                Some("private=y; session=y"),
-            ),
+            // "session" is host-only (include_subdomains FALSE)
+            ("https://media.example.test/account/sub", 99, Some("private=y")),
             ("https://example.test/accounting", 99, Some("session=y")),
             ("https://example.test/account/a", 100, Some("session=y")),
             ("http://example.test/account/a", 99, Some("session=y")),
@@ -379,8 +328,9 @@ mod tests {
 
     #[test]
     fn saves_replaces_and_clears_private_cookie_files() {
-        assert_eq!(safe_site_id("../"), "site");
-        assert_eq!(safe_site_id(&"a".repeat(80)).len(), 64);
+        assert!(safe_site_id("../").starts_with("site-"));
+        assert!(safe_site_id(&"a".repeat(80)).len() <= 64);
+        assert_eq!(safe_site_id("instagram"), "instagram");
         let id = format!(
             "../cookie-test-{}-{:?}",
             std::process::id(),
@@ -423,5 +373,74 @@ mod tests {
         clear_site_cookies(&id).unwrap();
         assert!(load_site_cookies(&id).is_empty());
         assert!(!path.exists());
+    }
+
+    fn cookie(domain: &str, host_only: bool) -> StoredCookie {
+        StoredCookie {
+            name: "sid".into(),
+            value: "1".into(),
+            domain: domain.into(),
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            expires: None,
+            host_only,
+        }
+    }
+
+    /// I-08: a host-only cookie goes to its own host only. Files saved before the flag existed
+    /// still load.
+    #[test]
+    fn host_only_cookies_stay_on_their_host() {
+        let old: Vec<StoredCookie> = serde_json::from_str(
+            r#"[{"name":"a","value":"b","domain":"x.test","path":"/","secure":false,"http_only":false,"expires":null}]"#,
+        )
+        .unwrap();
+        assert!(!old[0].host_only);
+        crate::check::cases(2000, |r| {
+            let domain = *r.pick(&["a.com", ".a.com", "a.com.", "A.com"]);
+            let host_only = r.coin();
+            let host = *r.pick(&["a.com", "evil.a.com", "www.a.com", "a.com.evil.test", "ba.com"]);
+            let url = web_url(&format!("https://{host}/")).unwrap();
+            let sent = !matching_cookies(&[cookie(domain, host_only)], &url, &["a.com".into()], 0).is_empty();
+            let expected = host == "a.com" || !host_only && host.ends_with(".a.com");
+            assert_eq!(sent, expected, "{domain} host_only={host_only} -> {host}");
+        });
+        let parsed = parse_netscape_cookies("a.com\tFALSE\t/\tFALSE\t0\tx\ty\n.a.com\tTRUE\t/\tFALSE\t0\tz\tw");
+        assert_eq!(parsed.iter().map(|c| c.host_only).collect::<Vec<_>>(), [true, false]);
+    }
+
+    /// I-07, I-09: a sign-in keeps its parent domain's cookies, never a public suffix's.
+    #[test]
+    fn scoping_keeps_parents_but_not_suffixes() {
+        crate::check::cases(2000, |r| {
+            let allowed = (*r.pick(&["www.example.com", "example.com", "a.b.example.com"])).to_string();
+            let domain = *r.pick(&[".example.com", "example.com", "com", ".com", "com.", "www.example.com", "other.com", "", ".", "example.com."]);
+            let mut kept = vec![cookie(domain, false)];
+            retain_scoped(&mut kept, std::slice::from_ref(&allowed));
+            let bare = domain.trim_matches('.');
+            let expected = bare.contains('.')
+                && (allowed == bare || allowed.ends_with(&format!(".{bare}")) || bare.ends_with(&format!(".{allowed}")));
+            assert_eq!(!kept.is_empty(), expected, "{domain:?} for {allowed}");
+        });
+    }
+
+    /// I-11: two different hosts or site ids never share a cookie file, and safe names stay put.
+    #[test]
+    fn cookie_files_are_one_per_site() {
+        let mut seen = HashMap::new();
+        crate::check::cases(3000, |r| {
+            let id = match r.below(3) {
+                0 => format!("{}.{}.com", r.pick(&["a", "ab", "a.b"]), r.pick(&["bc", "c", "b.c"])),
+                1 => r.string(80),
+                _ => (*r.pick(&["instagram", "my-site", "x_y"])).into(),
+            };
+            let file = safe_site_id(&id);
+            assert!(!file.is_empty() && file.len() <= 64 && !file.starts_with('.'), "{file:?}");
+            assert!(file.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)), "{file:?}");
+            assert_eq!(seen.entry(file.clone()).or_insert_with(|| id.clone()), &id, "{file}");
+        });
+        assert_ne!(safe_site_id("a.bc.com"), safe_site_id("ab.c.com"));
+        assert_eq!(safe_site_id("www.example.com"), "www.example.com");
     }
 }

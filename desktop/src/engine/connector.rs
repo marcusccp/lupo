@@ -2,17 +2,20 @@
 
 use std::{
     collections::HashMap,
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
+    time::SystemTime,
 };
 
-use regex::{Regex, escape};
+use regex::Regex;
 use reqwest::Method;
 use serde::Deserialize;
 
 use super::{
     EngineKind, RequestAuth, Result, checked_response, classify_media, cookies,
-    http_client_no_redirect, image, resolve, send_scoped, web_url,
+    http_client_no_redirect, image, read_text, resolve, send_scoped, web_url,
 };
 
 #[derive(Clone, Deserialize)]
@@ -35,9 +38,7 @@ pub struct ConnectorExtraction {
     pub title: String,
     pub media_url: String,
     pub kind: EngineKind,
-    /// Headers scoped to the manifest's domains. A third-party media URL receives none.
-    #[allow(dead_code)] // Retained for existing callers
-    pub headers: HashMap<String, String>,
+    /// The manifest's headers and cookies, sent only to its domains
     pub auth: RequestAuth,
 }
 
@@ -45,19 +46,97 @@ pub fn connectors_dir() -> Option<PathBuf> {
     Some(crate::settings::app_dir()?.join("connectors"))
 }
 
-pub fn load_connectors(dir: &Path) -> Vec<ConnectorManifest> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+type FileStamp = (OsString, u64, Option<SystemTime>);
+type ConnectorCache = HashMap<PathBuf, (Vec<FileStamp>, Arc<Vec<ConnectorManifest>>)>;
+type FastConnectorCache = HashMap<PathBuf, (Option<SystemTime>, Arc<Vec<ConnectorManifest>>)>;
+
+static CONNECTORS_CACHE: Mutex<Option<ConnectorCache>> = Mutex::new(None);
+static FAST_CONNECTORS_CACHE: Mutex<Option<FastConnectorCache>> = Mutex::new(None);
+static EMPTY_CONNECTORS: LazyLock<Arc<Vec<ConnectorManifest>>> = LazyLock::new(|| Arc::new(Vec::new()));
+
+pub fn invalidate_cache() {
+    if let Ok(mut guard) = CONNECTORS_CACHE.lock()
+        && let Some(cache) = guard.as_mut()
+    {
+        cache.clear();
+    }
+    if let Ok(mut guard) = FAST_CONNECTORS_CACHE.lock()
+        && let Some(cache) = guard.as_mut()
+    {
+        cache.clear();
+    }
+}
+
+/// Fast path for `classify_url`: validates directory `mtime` with a single `stat` and avoids
+/// per-entry `read_dir` / `metadata` syscalls on warm lookups; `refresh_sites` calls `invalidate_cache`.
+pub(super) fn load_connectors_cached_dir(dir: &Path) -> Arc<Vec<ConnectorManifest>> {
+    let Ok(meta) = fs::metadata(dir) else {
+        if let Ok(mut guard) = FAST_CONNECTORS_CACHE.lock()
+            && let Some(cache) = guard.as_mut()
+        {
+            cache.remove(dir);
+        }
+        return Arc::clone(&EMPTY_CONNECTORS);
     };
-    let mut paths: Vec<_> = entries
+    let dir_mtime = meta.modified().ok();
+    if let Ok(guard) = FAST_CONNECTORS_CACHE.lock()
+        && let Some(cache) = guard.as_ref()
+        && let Some((cached_mtime, manifests)) = cache.get(dir)
+        && *cached_mtime == dir_mtime
+    {
+        return Arc::clone(manifests);
+    }
+    let arc = load_connectors_arc(dir);
+    if let Ok(mut guard) = FAST_CONNECTORS_CACHE.lock() {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(dir.to_path_buf(), (dir_mtime, Arc::clone(&arc)));
+    }
+    arc
+}
+
+pub fn load_connectors_arc(dir: &Path) -> Arc<Vec<ConnectorManifest>> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        if let Ok(mut guard) = CONNECTORS_CACHE.lock()
+            && let Some(cache) = guard.as_mut()
+        {
+            cache.remove(dir);
+        }
+        return Arc::clone(&EMPTY_CONNECTORS);
+    };
+    let mut files: Vec<(OsString, u64, Option<SystemTime>, PathBuf)> = entries
         .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json") && path.is_file())
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            Some((entry.file_name(), meta.len(), meta.modified().ok(), path))
+        })
         .collect();
-    paths.sort();
-    paths
-        .into_iter()
-        .filter_map(|path| serde_json::from_slice::<ConnectorManifest>(&fs::read(path).ok()?).ok())
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if let Ok(guard) = CONNECTORS_CACHE.lock()
+        && let Some(cache) = guard.as_ref()
+        && let Some((cached_fp, manifests)) = cache.get(dir)
+        && cached_fp.len() == files.len()
+        && cached_fp
+            .iter()
+            .zip(&files)
+            .all(|((n1, l1, m1), (n2, l2, m2, _))| n1 == n2 && l1 == l2 && m1 == m2)
+    {
+        return Arc::clone(manifests);
+    }
+
+    let manifests: Vec<ConnectorManifest> = files
+        .iter()
+        .filter_map(|(_, _, _, path)| {
+            serde_json::from_slice::<ConnectorManifest>(&fs::read(path).ok()?).ok()
+        })
         .filter(|manifest| {
             !manifest.id.trim().is_empty()
                 && !manifest.name.trim().is_empty()
@@ -68,57 +147,112 @@ pub fn load_connectors(dir: &Path) -> Vec<ConnectorManifest> {
                     .chain(&manifest.title_regex)
                     .all(|pattern| Regex::new(pattern).is_ok())
         })
-        .collect()
+        .collect();
+    let fp: Vec<FileStamp> = files
+        .into_iter()
+        .map(|(name, len, mtime, _)| (name, len, mtime))
+        .collect();
+    let arc = Arc::new(manifests);
+    if let Ok(mut guard) = CONNECTORS_CACHE.lock() {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(dir.to_path_buf(), (fp, Arc::clone(&arc)));
+    }
+    arc
+}
+
+pub fn load_connectors(dir: &Path) -> Vec<ConnectorManifest> {
+    load_connectors_arc(dir).as_ref().clone()
+}
+
+/// Whether `host` is one of `domains` or below one. ".example.com" means the same as "example.com".
+pub(crate) fn host_allowed_str(host: &str, domains: &[impl AsRef<str>]) -> bool {
+    let host = host.trim_end_matches('.');
+    domains.iter().any(|domain| {
+        let domain = domain.as_ref().trim().trim_matches('.');
+        if domain.is_empty() {
+            return false;
+        }
+        if host.len() == domain.len() {
+            host.eq_ignore_ascii_case(domain)
+        } else if host.len() > domain.len() {
+            let split = host.len() - domain.len();
+            host.is_char_boundary(split)
+                && host.as_bytes()[split - 1] == b'.'
+                && host[split..].eq_ignore_ascii_case(domain)
+        } else {
+            false
+        }
+    })
 }
 
 pub fn host_allowed(url: &str, domains: &[String]) -> bool {
-    let Ok(url) = web_url(url) else { return false };
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_end_matches('.');
-    domains.iter().any(|domain| {
-        let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        !domain.is_empty()
-            && (host == domain
-                || host
-                    .strip_suffix(&domain)
-                    .is_some_and(|prefix| prefix.ends_with('.')))
-    })
+    web_url(url).is_ok_and(|url| host_allowed_url(&url, domains))
+}
+
+pub(super) fn host_allowed_url(url: &url::Url, domains: &[String]) -> bool {
+    url.host_str().is_some_and(|host| host_allowed_str(host, domains))
 }
 
 /// A single star cannot consume a slash. Two stars can span multiple path segments.
 pub fn pattern_matches(pattern: &str, url: &str) -> bool {
-    let mut regex = String::from(r"\A");
-    let mut rest = pattern;
-    while let Some((literal, tail)) = rest.split_once('*') {
-        regex.push_str(&escape(literal));
-        if let Some(tail) = tail.strip_prefix('*') {
-            regex.push_str("(?s:.*)");
-            rest = tail;
+    let p = pattern.as_bytes();
+    let u = url.as_bytes();
+    let (mut pi, mut ui) = (0usize, 0usize);
+    let mut sstar: Option<(usize, usize)> = None;
+    let mut dstar: Option<(usize, usize)> = None;
+
+    while ui < u.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            if pi + 1 < p.len() && p[pi + 1] == b'*' {
+                pi += 2;
+                dstar = Some((pi, ui));
+                sstar = None;
+            } else {
+                pi += 1;
+                sstar = Some((pi, ui));
+            }
+        } else if pi < p.len() && p[pi] == u[ui] {
+            pi += 1;
+            ui += 1;
+        } else if let Some((sp, su)) = sstar
+            && u[su] != b'/'
+        {
+            let next_u = su + 1;
+            sstar = Some((sp, next_u));
+            pi = sp;
+            ui = next_u;
+        } else if let Some((dp, du)) = dstar {
+            let next_u = du + 1;
+            dstar = Some((dp, next_u));
+            sstar = None;
+            pi = dp;
+            ui = next_u;
         } else {
-            regex.push_str("[^/]*");
-            rest = tail;
+            return false;
         }
     }
-    regex.push_str(&escape(rest));
-    regex.push_str(r"\z");
-    Regex::new(&regex).is_ok_and(|pattern| pattern.is_match(url))
+
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
-pub fn match_url<'a>(
+pub(super) fn match_parsed_url<'a>(
     connectors: &'a [ConnectorManifest],
-    url: &str,
+    url: &url::Url,
 ) -> Option<&'a ConnectorManifest> {
-    let url = web_url(url).ok()?;
+    let host = url.host_str()?;
+    let url_str = url.as_str();
     let mut best = None;
     for connector in connectors {
-        if !host_allowed(url.as_str(), &connector.domains) {
+        if !host_allowed_str(host, &connector.domains) {
             continue;
         }
         for pattern in &connector.match_patterns {
             if best.is_none_or(|(_, length)| pattern.len() > length)
-                && pattern_matches(pattern, url.as_str())
+                && pattern_matches(pattern, url_str)
             {
                 best = Some((connector, pattern.len()));
             }
@@ -127,19 +261,12 @@ pub fn match_url<'a>(
     best.map(|(connector, _)| connector)
 }
 
-#[allow(dead_code)] // Stage 2 connector sign-in
-pub fn auth_for_connector(connector: &ConnectorManifest, cookies_from: &str) -> RequestAuth {
-    let domain_url = connector
-        .domains
-        .first()
-        .map(|domain| format!("https://{}/", domain.trim()));
-    let target = connector
-        .login_url
-        .as_deref()
-        .filter(|url| host_allowed(url, &connector.domains))
-        .or(domain_url.as_deref())
-        .unwrap_or_default();
-    auth_for_url(connector, cookies_from, target)
+pub fn match_url<'a>(
+    connectors: &'a [ConnectorManifest],
+    url: &str,
+) -> Option<&'a ConnectorManifest> {
+    let url = web_url(url).ok()?;
+    match_parsed_url(connectors, &url)
 }
 
 fn auth_for_url(connector: &ConnectorManifest, cookies_from: &str, target: &str) -> RequestAuth {
@@ -198,10 +325,7 @@ fn extract(
             None,
             Some(&connector.domains),
         )?;
-        let html = checked_response(response)?
-            .text()
-            .map_err(reqwest::Error::without_url)?;
-        (final_url, html)
+        (final_url, read_text(checked_response(response)?)?)
     } else {
         (url, String::new())
     };
@@ -233,16 +357,10 @@ fn extract(
     if final_url.scheme() == "https" && media.scheme() == "http" {
         auth = RequestAuth::default();
     }
-    let headers = if host_allowed(media.as_str(), &auth.allowed_domains) {
-        connector.headers.clone()
-    } else {
-        HashMap::new()
-    };
     Ok(ConnectorExtraction {
         title,
         media_url: media.into(),
         kind,
-        headers,
         auth,
     })
 }
@@ -299,6 +417,34 @@ mod tests {
                 &allowed
             ));
         });
+    }
+
+    /// B-30, I-45: a host is allowed exactly when it is a listed domain or below one, however the
+    /// domain is written (".example.com", "EXAMPLE.com.") and whatever port the link has.
+    #[test]
+    fn allowlist_matches_only_the_domain_and_below() {
+        crate::check::cases(3000, |r| {
+            // Domains are written in ASCII; a link's host may be an IDN or in capitals
+            let domain = (*r.pick(&["example.com", "a.b.example.com", "xn--bcher-kva.de"])).to_string();
+            let written = format!(
+                "{}{}{}",
+                r.pick(&["", "."]),
+                if r.coin() { domain.to_ascii_uppercase() } else { domain.clone() },
+                r.pick(&["", "."])
+            );
+            let host = format!(
+                "{}{}{}",
+                r.pick(&["", "www.", "x.y.", "evil", "evil-"]),
+                r.pick(&["example.com", "EXAMPLE.com", "a.b.example.com", "bücher.de", "BÜCHER.de", "example.org", "com", "b.example.com"]),
+                r.pick(&["", ".", ".evil.test"])
+            );
+            let url = format!("https://{host}{}/p", r.pick(&["", ":8443"]));
+            let Ok(parsed) = web_url(&url) else { return };
+            let h = parsed.host_str().unwrap().trim_end_matches('.');
+            let expected = h == domain || h.ends_with(&format!(".{domain}"));
+            assert_eq!(host_allowed(&url, std::slice::from_ref(&written)), expected, "{url} vs {written}");
+        });
+        assert!(host_allowed("https://www.example.com/", &[".example.com".into()]));
     }
 
     #[test]
@@ -392,7 +538,7 @@ mod tests {
         let result =
             extract_with_connector_auth(&connector, &server.url("/"), "ipv4", "none").unwrap();
         assert_eq!(result.media_url, "https://cdn.example.com/v.mp4");
-        assert!(result.headers.is_empty());
+        assert!(!result.auth.sends_to(&web_url(&result.media_url).unwrap()));
         assert_eq!(result.auth.allowed_domains, ["127.0.0.1"]);
         for error in [
             "HTTP 401",
@@ -422,9 +568,69 @@ mod tests {
             extract_with_connector(&connectors[0], "https://example.com/file.mp4", "auto").unwrap();
         assert_eq!(result.kind, EngineKind::Direct);
         assert_eq!(result.title, "File");
-        assert_eq!(result.headers["Referer"], "https://example.com/");
+        assert_eq!(result.auth.headers["Referer"], "https://example.com/");
+        assert!(result.auth.sends_to(&web_url(&result.media_url).unwrap()));
         assert!(
             extract_with_connector(&connectors[0], "https://other.test/file.mp4", "auto").is_err()
         );
+    }
+
+    fn regex_pattern_matches(pattern: &str, url: &str) -> bool {
+        let mut regex = String::from(r"\A");
+        let mut rest = pattern;
+        while let Some((literal, tail)) = rest.split_once('*') {
+            regex.push_str(&regex::escape(literal));
+            if let Some(tail) = tail.strip_prefix('*') {
+                regex.push_str("(?s:.*)");
+                rest = tail;
+            } else {
+                regex.push_str("[^/]*");
+                rest = tail;
+            }
+        }
+        regex.push_str(&regex::escape(rest));
+        regex.push_str(r"\z");
+        Regex::new(&regex).is_ok_and(|re| re.is_match(url))
+    }
+
+    #[test]
+    fn glob_matcher_matches_regex_semantics_across_random_cases() {
+        let alphabet = *b"ab/.*?\n";
+        crate::check::cases(3_000, |r| {
+            let plen = r.below(18);
+            let ulen = r.below(24);
+            let pat: String = (0..plen)
+                .map(|_| alphabet[r.below(alphabet.len())] as char)
+                .collect();
+            let url: String = (0..ulen)
+                .map(|_| alphabet[r.below(alphabet.len() - 1)] as char)
+                .collect();
+            assert_eq!(
+                pattern_matches(&pat, &url),
+                regex_pattern_matches(&pat, &url),
+                "pat={pat:?} url={url:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn load_connectors_cache_reflects_disk_add_edit_remove() {
+        let dir = super::super::tests::TestDir::new();
+        assert!(load_connectors(&dir.0).is_empty());
+
+        let file = dir.0.join("site.json");
+        fs::write(&file, r#"{"id":"one","name":"One","domains":["example.com"],"match":["https://example.com/**"]}"#).unwrap();
+        let loaded = load_connectors(&dir.0);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "one");
+
+        // Edit in place (different length and/or mtime)
+        fs::write(&file, r#"{"id":"two-updated","name":"Two","domains":["example.com"],"match":["https://example.com/**"]}"#).unwrap();
+        let loaded = load_connectors(&dir.0);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "two-updated");
+
+        fs::remove_file(&file).unwrap();
+        assert!(load_connectors(&dir.0).is_empty());
     }
 }

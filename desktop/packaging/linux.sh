@@ -39,7 +39,7 @@ Homepage: https://github.com/marcusccp/lupo
 Description: Video and audio downloader
  Downloads videos and audio from YouTube and many other sites.
 CONTROL
-dpkg-deb --root-owner-group --build "$work/deb" "$out/lupo-linux-$arch.deb" >/dev/null
+dpkg-deb -Zxz -z9 --root-owner-group --build "$work/deb" "$out/lupo-linux-$arch.deb" >/dev/null
 
 # rpm
 cat > "$work/lupo.spec" <<SPEC
@@ -63,7 +63,7 @@ cp -a $root/. %{buildroot}/
 /usr/share/applications/lupo.desktop
 /usr/share/icons/hicolor/*/apps/lupo.*
 SPEC
-rpmbuild -bb --quiet --target "$rpm" --define "_topdir $work/rpm" "$work/lupo.spec"
+rpmbuild -bb --quiet --target "$rpm" --define "_topdir $work/rpm" --define "_binary_payload w9.xzdio" "$work/lupo.spec"
 cp "$work"/rpm/RPMS/*/*.rpm "$out/lupo-linux-$arch.rpm"
 
 # AppImage

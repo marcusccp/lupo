@@ -12,7 +12,7 @@ DisableDirPage=auto
 SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\lupo.ico
 CloseApplications=yes
-Compression=lzma2
+Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 #if Scope == "system"

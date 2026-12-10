@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::{
-    CancelFlag, EngineKind, Result, connector::host_allowed, cookies::StoredCookie, web_url,
+    CancelFlag, EngineKind, Result, cookies::StoredCookie, web_url,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,10 +114,13 @@ pub fn parse_cdp_cookies(val: &Value) -> Vec<StoredCookie> {
                 .as_f64()
                 .filter(|&n| n > 0.)
                 .map(|n| n as i64);
+            let domain = cookie["domain"].as_str()?;
             Some(StoredCookie {
                 name: cookie["name"].as_str()?.into(),
                 value: cookie["value"].as_str()?.into(),
-                domain: cookie["domain"].as_str()?.into(),
+                // Chromium writes a leading dot on cookies its subdomains also get
+                host_only: !domain.starts_with('.'),
+                domain: domain.into(),
                 path: cookie["path"].as_str()?.into(),
                 secure: cookie["secure"].as_bool().unwrap_or(false),
                 http_only: cookie["httpOnly"].as_bool().unwrap_or(false),
@@ -727,15 +730,9 @@ fn refresh_capture(cdp: &mut CdpClient, domains: &[String], result: &mut Browser
             cdp.call("Network.getAllCookies", json!({}))
         }
     }) {
-        result.cookies = parse_cdp_cookies(&cookies)
-            .into_iter()
-            .filter(|cookie| {
-                host_allowed(
-                    &format!("https://{}/", cookie.domain.trim_start_matches('.')),
-                    domains,
-                )
-            })
-            .collect();
+        // Also the parent domain's: signing in at www.example.com sets .example.com cookies
+        result.cookies = parse_cdp_cookies(&cookies);
+        super::cookies::retain_scoped(&mut result.cookies, domains);
     }
     if !cdp.closed
         && let Ok(state) = cdp.call("Runtime.evaluate", json!({

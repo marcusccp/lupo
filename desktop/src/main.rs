@@ -13,13 +13,16 @@ use gpui_kit::component::{
 };
 use std::{
     borrow::Cow,
-    collections::HashMap,
-    path::PathBuf,
+    collections::{HashMap, VecDeque},
+    future::Future,
+    path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, Mutex},
+    task::{Poll, Waker},
     time::{Duration, Instant},
 };
 
+mod assets;
 mod background;
 mod changelog;
 #[cfg(test)]
@@ -44,7 +47,7 @@ use gpui_kit::{
     MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, TitlebarOptions, WeakEntity, Window, WindowBounds,
     ObjectFit, StyledImage as _, WindowControlArea, WindowDecorations, WindowOptions, div, img,
-    black, prelude::FluentBuilder as _, px, relative, size, svg,
+    black, prelude::FluentBuilder as _, px, relative, size,
 };
 
 fn main() {
@@ -54,7 +57,7 @@ fn main() {
         return;
     }
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(assets::LupoAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             cx.text_system()
@@ -98,9 +101,6 @@ const FONTS: [&[u8]; 3] = [
     include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf"),
     include_bytes!("../assets/fonts/IBMPlexMono-SemiBold.ttf"),
 ];
-
-/// The resting corgi of the empty list; drawn as a shape in the theme's muted colour.
-const EMPTY_CORGI: &[u8] = include_bytes!("../assets/empty-corgi.svg");
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -264,6 +264,27 @@ fn sparkline_keeps_its_width() {
     assert_eq!(sparkline(&s), format!("{}▁▅█", "▁".repeat(17)));
     // 120 ticks fill the line exactly; a flat speed (or paused, all zero) sits in the middle
     assert_eq!(sparkline(&[0.; 120]), "▄".repeat(20));
+
+    // Wrapped VecDeque (non-empty back slice) produces identical output to slice
+    let mut ring = VecDeque::with_capacity(120);
+    for i in 0..150 {
+        ring.push_back(f64::from(i) * 1e5);
+        if ring.len() > 120 {
+            ring.pop_front();
+        }
+    }
+    let flat: Vec<f64> = ring.iter().copied().collect();
+    assert_eq!(sparkline_deque(&ring), sparkline(&flat));
+}
+
+#[test]
+fn case_insensitive_search_matches_without_alloc() {
+    assert!(contains_ignore_case("Sample Video Title", ""));
+    assert!(contains_ignore_case("Sample Video Title", "video"));
+    assert!(contains_ignore_case("Sample Video Title", "TITLE"));
+    assert!(contains_ignore_case("https://Example.COM/Watch?v=AbC", "example.com/watch"));
+    assert!(!contains_ignore_case("short", "longer needle"));
+    assert!(!contains_ignore_case("Sample Video", "audio"));
 }
 
 #[test]
@@ -273,6 +294,531 @@ fn reads_links_like_the_website() {
     let many: String = (0..60).map(|i| format!("https://e.com/{i} ")).collect();
     assert_eq!(links(&many).len(), 50);
     assert!(links("nothing here").is_empty());
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn test_item(id: u64, url: &str, temp: PathBuf) -> Item {
+        Item {
+            id,
+            url_args: Vec::new(),
+            kind: Kind::Video,
+            quality: "1080p".into(),
+            ext: "mp4",
+            playlist: None,
+            task: download::Task {
+                engine: EngineKind::YtDlp,
+                url: url.into(),
+                audio: false,
+                height: Some(1080),
+                format: "mp4",
+                image_format: "original",
+                title_hint: None,
+                args: Vec::new(),
+                dir: PathBuf::new(),
+                temp,
+                auth: Default::default(),
+                overwrite_mode: "replace",
+            },
+            job: Shared::default(),
+            child: None,
+            previous: None,
+            reported: false,
+        }
+    }
+
+    /// B-01: Smart Mode and toolbar kind never get stuck on Image.
+    #[test]
+    fn smart_tab_never_sticks_on_image() {
+        check::cases(3000, |rng| {
+            let mut tab = 0usize;
+            let mut kind = Kind::Video;
+            let mut smart = false;
+            for _ in 0..1 + rng.below(20) {
+                match rng.below(4) {
+                    0 => {
+                        tab = rng.below(TABS.len());
+                        apply_tab(tab, &mut kind);
+                    }
+                    1 => {
+                        let label = *rng.pick(&TOOLBAR_KINDS);
+                        apply_toolbar_kind(&mut tab, &mut kind, label);
+                        if label != "image" {
+                            assert_ne!(toolbar_kind(tab, kind), Kind::Image);
+                        }
+                    }
+                    2 => {
+                        smart = rng.coin();
+                    }
+                    _ => {
+                        let pasted_kind = *rng.pick(&[Kind::Video, Kind::Audio, Kind::Image, Kind::File]);
+                        let mut row = test_item(1, "https://example.com/v", PathBuf::new());
+                        row.kind = pasted_kind;
+                        if !row.matches_tab(tab) {
+                            tab = 0;
+                        }
+                        if smart && pasted_kind != Kind::Image {
+                            assert_ne!(toolbar_kind(tab, kind), Kind::Image);
+                        }
+                    }
+                }
+                assert_ne!(kind, Kind::Image, "saved kind must never be Image");
+                if tab != 3 {
+                    assert_ne!(toolbar_kind(tab, kind), Kind::Image);
+                }
+            }
+        });
+    }
+
+    /// B-03: bumping one menu's epoch never modifies any sibling menu's epoch.
+    #[test]
+    fn menu_epochs_are_independent() {
+        const ALL_IDS: [&str; 5] = ["kind", "quality", "format-video", "sort", "theme"];
+        check::cases(1000, |rng| {
+            let count = 2 + rng.below(4);
+            let ids = &ALL_IDS[..count];
+            let mut epochs = MenuEpochs::default();
+            for _ in 0..1 + rng.below(20) {
+                let target = *rng.pick(ids);
+                let before: Vec<u64> = ids.iter().map(|id| epochs.get(id)).collect();
+                let target_ix = ids.iter().position(|id| *id == target).unwrap();
+                let next = epochs.bump(target);
+                assert_eq!(next, before[target_ix].wrapping_add(1));
+                for (ix, id) in ids.iter().enumerate() {
+                    if ix == target_ix {
+                        assert_eq!(epochs.get(id), next);
+                    } else {
+                        assert_eq!(epochs.get(id), before[ix], "sibling {id} changed when bumping {target}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// B-09: pasted text yields <= 50 unique http(s):// links in first-occurrence order.
+    #[test]
+    fn paste_links_dedup_cap_and_order() {
+        check::cases(3000, |rng| {
+            let pool: Vec<String> = (0..65)
+                .map(|i| {
+                    let scheme = if rng.coin() { "https://" } else { "http://" };
+                    let suffix = *rng.pick(&["", ".", ")", ";", "/watch?v=1"]);
+                    format!("{scheme}site{i}.example.com/item{suffix}")
+                })
+                .collect();
+            let mut text = String::new();
+            let count = rng.below(81);
+            for _ in 0..count {
+                let sep = *rng.pick(&[" ", "\n", "\t", ", ", ","]);
+                let token = match rng.below(4) {
+                    0..=1 => rng.pick(&pool).clone(),
+                    2 => format!("ftp://ignored.example/{}", rng.below(20)),
+                    _ => rng.string(40),
+                };
+                text.push_str(&token);
+                text.push_str(sep);
+            }
+            let got = links(&text);
+            let mut expected = Vec::new();
+            for w in text.split(|c: char| c.is_whitespace() || c == ',') {
+                if (w.starts_with("https://") || w.starts_with("http://"))
+                    && !expected.iter().any(|u| u == w)
+                    && expected.len() < 50
+                {
+                    expected.push(w.to_string());
+                }
+            }
+            assert!(got.len() <= 50);
+            let unique: HashSet<&String> = got.iter().collect();
+            assert_eq!(unique.len(), got.len(), "duplicate links returned");
+            assert!(got.iter().all(|u| u.starts_with("http://") || u.starts_with("https://")));
+            assert_eq!(got, expected);
+        });
+    }
+
+    /// B-12: reveal_target walks up to the deepest existing ancestor when files/folders are deleted.
+    #[test]
+    fn reveal_target_returns_deepest_existing_ancestor() {
+        let base = std::env::temp_dir().join(format!("lupo-reveal-test-{}", std::process::id()));
+        check::cases(200, |rng| {
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            let depth = rng.below(6);
+            let mut chain = vec![base.clone()];
+            let mut cur = base.clone();
+            for d in 0..depth {
+                cur = cur.join(format!("d{d}"));
+                std::fs::create_dir_all(&cur).unwrap();
+                chain.push(cur.clone());
+            }
+            let file = cur.join("clip.mp4");
+            std::fs::write(&file, b"ok").unwrap();
+            chain.push(file.clone());
+
+            // Delete a random suffix of components (never deleting `base`)
+            let delete_suffix = rng.below(chain.len());
+            let keep_count = chain.len() - delete_suffix;
+            for p in chain[keep_count..].iter().rev() {
+                let _ = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+            }
+            let expected = &chain[keep_count - 1];
+            let target = reveal_target(&file);
+            assert!(target.exists(), "reveal_target returned missing path: {target:?}");
+            assert_eq!(target, expected.as_path());
+        });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// B-25: active URLs cannot be enqueued twice, while terminal URLs can be re-queued.
+    #[test]
+    fn enqueue_dedups_non_terminal_urls_only() {
+        const URLS: [&str; 5] = [
+            "https://example.com/a",
+            "https://example.com/b",
+            "https://example.com/c",
+            "https://example.com/d",
+            "https://example.com/e",
+        ];
+        check::cases(1000, |rng| {
+            let mut items: Vec<Item> = Vec::new();
+            let mut next_id = 0u64;
+            for _ in 0..1 + rng.below(30) {
+                let url = *rng.pick(&URLS);
+                if rng.below(4) == 0 && !items.is_empty() {
+                    let ix = rng.below(items.len());
+                    let terminal = match rng.below(5) {
+                        0 => State::Done(PathBuf::from("out.mp4")),
+                        1 => State::Failed("download failed".into()),
+                        2 => State::Stopped,
+                        3 => State::Paused,
+                        _ => State::Skipped,
+                    };
+                    items[ix].job.lock().unwrap().state = terminal;
+                } else {
+                    let active_exists = items.iter().any(|i| i.task.url == url && !i.finished());
+                    assert_eq!(can_enqueue(&items, url), !active_exists);
+                    if can_enqueue(&items, url) {
+                        next_id += 1;
+                        items.insert(0, test_item(next_id, url, PathBuf::new()));
+                    }
+                }
+                let active_urls: Vec<&str> = items.iter().filter(|i| !i.finished()).map(|i| i.task.url.as_str()).collect();
+                let distinct: HashSet<&str> = active_urls.iter().copied().collect();
+                assert_eq!(active_urls.len(), distinct.len(), "duplicate active URL enqueued");
+            }
+        });
+    }
+
+    /// B-27 & I-38: row actions follow Item.id across front-insertions/removals, missing ids are no-ops,
+    /// and removal cancels and deletes the job partial folder.
+    #[test]
+    fn row_actions_target_exact_id_and_clean_partials() {
+        let root = std::env::temp_dir().join(format!("lupo-b27-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        check::cases(2000, |rng| {
+            let mut items: Vec<Item> = Vec::new();
+            let mut expected: HashMap<u64, u8> = HashMap::new(); // 0=Queued, 1=Stopped
+            let mut next_id = 1u64;
+            let initial = 1 + rng.below(10);
+            for _ in 0..initial {
+                let id = next_id;
+                next_id += 1;
+                let temp = root.join(id.to_string());
+                let _ = std::fs::create_dir_all(&temp);
+                items.insert(0, test_item(id, &format!("https://example.com/{id}"), temp));
+                expected.insert(id, 0);
+            }
+            for _ in 0..1 + rng.below(20) {
+                match rng.below(3) {
+                    0 => {
+                        let id = next_id;
+                        next_id += 1;
+                        let temp = root.join(id.to_string());
+                        let _ = std::fs::create_dir_all(&temp);
+                        items.insert(0, test_item(id, &format!("https://example.com/{id}"), temp));
+                        expected.insert(id, 0);
+                    }
+                    1 => {
+                        let id = if rng.coin() && !items.is_empty() {
+                            items[rng.below(items.len())].id
+                        } else {
+                            next_id + 100
+                        };
+                        let action = *rng.pick(&["stop", "cancel", "remove from list"]);
+                        let out = apply_row_action(&mut items, id, action);
+                        if let std::collections::hash_map::Entry::Occupied(mut e) = expected.entry(id) {
+                            if action == "remove from list" {
+                                assert!(matches!(out, RowActionOutcome::Removed));
+                                e.remove();
+                                assert!(!root.join(id.to_string()).exists());
+                            } else {
+                                e.insert(1);
+                            }
+                        } else {
+                            assert!(matches!(out, RowActionOutcome::Continue));
+                        }
+                    }
+                    _ => {
+                        let missing = next_id + 500 + rng.below(50) as u64;
+                        let before: Vec<u64> = items.iter().map(|i| i.id).collect();
+                        let out = apply_row_action(&mut items, missing, "remove from list");
+                        assert!(matches!(out, RowActionOutcome::Continue));
+                        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), before);
+                    }
+                }
+                assert_eq!(items.len(), expected.len());
+                for item in &items {
+                    let s = item.job.lock().unwrap();
+                    let code = if matches!(s.state, State::Stopped) { 1 } else { 0 };
+                    assert_eq!(expected.get(&item.id), Some(&code));
+                }
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// I-25: per-PID partial/info subdirs never touch an active sibling's directories while cleaning dead PID dirs.
+    #[test]
+    fn pid_subdirs_preserve_active_siblings_and_clean_stale() {
+        let root = std::env::temp_dir().join(format!("lupo-i25-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let partial_root = root.join("partial");
+        let info_root = root.join("info");
+
+        let sibling_lock = prepare_run_dirs(&partial_root, Some(&info_root), 1001).unwrap();
+        let sibling_job = partial_root.join("1001/1");
+        std::fs::create_dir_all(&sibling_job).unwrap();
+        std::fs::write(sibling_job.join("part.tmp"), b"active").unwrap();
+        let sibling_info = info_root.join("1001/meta.json");
+        std::fs::write(&sibling_info, b"{}").unwrap();
+
+        let stale_lock = prepare_run_dirs(&partial_root, Some(&info_root), 1002).unwrap();
+        let stale_job = partial_root.join("1002/1");
+        std::fs::create_dir_all(&stale_job).unwrap();
+        std::fs::write(stale_job.join("stale.tmp"), b"dead").unwrap();
+        drop(stale_lock); // simulates crashed sibling releasing OS lock
+
+        let _me_lock = prepare_run_dirs(&partial_root, Some(&info_root), 1003).unwrap();
+        assert!(sibling_job.join("part.tmp").exists(), "active sibling partial deleted");
+        assert!(sibling_info.exists(), "active sibling info deleted");
+        assert!(!partial_root.join("1002").exists(), "stale PID partial dir not swept");
+        assert!(!info_root.join("1002").exists(), "stale PID info dir not swept");
+
+        drop(sibling_lock);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// I-43: UI boundary scrubs any internal program names before displaying errors.
+    #[test]
+    fn ui_errors_never_leak_internal_program_names() {
+        for raw in [
+            "yt-dlp failed",
+            "No module named 'yt_dlp'",
+            "youtube-dl error",
+            "ffmpeg exited 1",
+            "ffprobe failed",
+            "deno missing",
+            "gallery-dl error",
+            "No module named 'gallery_dl'",
+            "python traceback",
+            "   ",
+        ] {
+            let cleaned = safe_ui_error(raw, "fallback");
+            assert_eq!(cleaned, "fallback", "leaked internal tool in {raw:?}");
+        }
+        assert_eq!(safe_ui_error("Network error", "fallback"), "Network error");
+    }
+}
+
+#[cfg(test)]
+#[ignore]
+#[test]
+fn perf_benchmarks() {
+    use std::hint::black_box;
+
+    // 1. engine::connector::pattern_matches — 50,000 glob checks with * and **
+    {
+        let cases = [
+            ("https://example.com/*/watch/*", "https://example.com/user/watch/12345", true),
+            ("https://example.com/*/watch/*", "https://example.com/user/extra/watch/12345", false),
+            ("https://example.com/**/video/**.mp4", "https://example.com/a/b/c/video/x/y/clip.mp4", true),
+            ("https://example.com/**/video/**.mp4", "https://example.com/a/b/c/video/x/y/clip.webm", false),
+            ("https://cdn.site.org/assets/*/v?/media/**", "https://cdn.site.org/assets/hd/v?/media/2026/01/stream.m3u8", true),
+        ];
+        let start = Instant::now();
+        let mut hits = 0usize;
+        for i in 0..50_000 {
+            let (pat, url, _) = cases[i % cases.len()];
+            if engine::connector::pattern_matches(black_box(pat), black_box(url)) {
+                hits += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        println!("1. pattern_matches (50,000): {:.3} ms (hits={})", elapsed.as_secs_f64() * 1e3, black_box(hits));
+    }
+
+    // 2. engine::classify_url — 2,000 calls with 5 .json connector manifests
+    {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.prev {
+                        Some(v) => std::env::set_var(self.key, v),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+        let key = if cfg!(windows) { "APPDATA" } else { "HOME" };
+        let prev = std::env::var_os(key);
+        let temp_home = std::env::temp_dir().join(format!("lupo-perf-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_home);
+        std::fs::create_dir_all(&temp_home).unwrap();
+        let _guard = EnvGuard { key, prev };
+        unsafe { std::env::set_var(key, &temp_home); }
+        let conn_dir = engine::connector::connectors_dir().unwrap();
+        std::fs::create_dir_all(&conn_dir).unwrap();
+        for i in 0..5 {
+            let json = format!(
+                r#"{{"id":"site{i}","name":"Site {i}","domains":["site{i}.example.com"],"match":["https://site{i}.example.com/watch/*","https://site{i}.example.com/v/**"],"media_regex":"src=\"(?P<url>[^\"]+)\""}}"#
+            );
+            std::fs::write(conn_dir.join(format!("site{i}.json")), json).unwrap();
+        }
+        let urls = [
+            "https://site0.example.com/watch/abc",
+            "https://site4.example.com/v/2026/12/clip",
+            "https://cdn.example.net/file.mp4",
+            "https://cdn.example.net/stream.m3u8",
+            "https://youtube.com/watch?v=dQw4w9WgXcQ",
+        ];
+        let start = Instant::now();
+        let mut connector_hits = 0usize;
+        for i in 0..2_000 {
+            if engine::classify_url(black_box(urls[i % urls.len()])) == EngineKind::Connector {
+                connector_hits += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        let _ = std::fs::remove_dir_all(&temp_home);
+        println!("2. classify_url (2,000 w/ 5 manifests): {:.3} ms (hits={})", elapsed.as_secs_f64() * 1e3, black_box(connector_hits));
+    }
+
+    // 3. engine::dedup::Archive::record — 200 sequential unique appends into 500-entry archive
+    {
+        let dir = std::env::temp_dir().join(format!("lupo-perf-archive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive_file = dir.join("archive.txt");
+        let mut seed = String::new();
+        for i in 0..500 {
+            seed.push_str(&format!("youtube seed_{i:05}\n"));
+        }
+        std::fs::write(&archive_file, seed).unwrap();
+        let mut archive = engine::dedup::Archive::open(&archive_file).unwrap();
+        let start = Instant::now();
+        let mut recorded = 0usize;
+        for i in 0..200 {
+            if archive.record(black_box("youtube"), black_box(&format!("new_{i:05}"))).unwrap() {
+                recorded += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("3. Archive::record (200 appends into 500): {:.3} ms (recorded={})", elapsed.as_secs_f64() * 1e3, black_box(recorded));
+    }
+
+    // 4. i18n::t — 200,000 lookups across head, middle, tail, and unknown keys
+    {
+        let keys = [
+            "paste link",
+            "when a download finishes",
+            "done",
+            "ayu mirage",
+            "Video Title Not In Table #12345",
+        ];
+        let start = Instant::now();
+        let mut total_len = 0usize;
+        for i in 0..200_000 {
+            total_len += i18n::t(black_box(keys[i % keys.len()])).len();
+        }
+        let elapsed = start.elapsed();
+        println!("4. i18n::t (200,000 lookups): {:.3} ms (len={})", elapsed.as_secs_f64() * 1e3, black_box(total_len));
+    }
+
+    // 5. Search filtering across 1,000 items (200 passes = 200,000 item checks)
+    {
+        let items: Vec<(String, String)> = (0..1_000)
+            .map(|i| (
+                format!("Sample Video Title Number {i} [1080p HD]"),
+                format!("https://video.example.com/watch?v=Item_{i:04}&list=PL123"),
+            ))
+            .collect();
+        let query = "number 777";
+        let start = Instant::now();
+        let mut matched = 0usize;
+        for _ in 0..200 {
+            for (title, url) in &items {
+                let hit = contains_ignore_case(black_box(title), black_box(query))
+                    || contains_ignore_case(black_box(url), black_box(query));
+                if hit {
+                    matched += 1;
+                }
+            }
+        }
+        let elapsed = start.elapsed();
+        println!("5. search filter (200x1000 items): {:.3} ms ({:.3} us/1k, matched={})", elapsed.as_secs_f64() * 1e3, elapsed.as_secs_f64() * 1e6 / 200.0, black_box(matched));
+    }
+
+    // 6. Speed sparkline ring update — 200,000 ticks at full 120-sample window
+    {
+        let mut speeds: VecDeque<f64> = (0..120).map(|i| i as f64 * 1000.0).collect();
+        let start = Instant::now();
+        for i in 0..200_000 {
+            speeds.push_back(black_box(i as f64));
+            if speeds.len() > 120 {
+                speeds.pop_front();
+            }
+        }
+        let elapsed = start.elapsed();
+        println!("6. speed ring update (200,000 ticks): {:.3} ms (last={})", elapsed.as_secs_f64() * 1e3, black_box(speeds[119]));
+    }
+
+    // 7. themes::swatch — 200,000 lookups
+    {
+        let names = ["matinee paper", "tokyo night", "ayu mirage", "light", "dark", "auto"];
+        let start = Instant::now();
+        let mut acc = 0u64;
+        for i in 0..200_000 {
+            let (a, b, c) = themes::swatch(black_box(names[i % names.len()]));
+            acc = acc.wrapping_add(u64::from(a ^ b ^ c));
+        }
+        let elapsed = start.elapsed();
+        println!("7. themes::swatch (200,000 lookups): {:.3} ms (acc={})", elapsed.as_secs_f64() * 1e3, black_box(acc));
+    }
+
+    // 8. background::rgba_to_bgra on 960x540 frame (500 frames)
+    {
+        let mut frame = vec![0xAAu8; 960 * 540 * 4];
+        for (i, chunk) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            chunk[0] = (i & 0xff) as u8;
+            chunk[1] = 0x55;
+            chunk[2] = ((i >> 3) & 0xff) as u8;
+            chunk[3] = 0xff;
+        }
+        let start = Instant::now();
+        for _ in 0..500 {
+            background::bench_rgba_to_bgra(black_box(&mut frame));
+        }
+        let elapsed = start.elapsed();
+        println!("8. rgba_to_bgra (500 x 960x540): {:.3} ms ({:.3} ms/frame, b0={})", elapsed.as_secs_f64() * 1e3, elapsed.as_secs_f64() * 1e3 / 500.0, black_box(frame[0]));
+    }
 }
 
 /// "1080p" -> Some(1080), "best" -> None
@@ -304,6 +850,32 @@ struct Item {
 impl Item {
     fn finished(&self) -> bool {
         matches!(self.job.lock().unwrap().state, State::Done(_) | State::Failed(_) | State::Stopped | State::Paused | State::Skipped)
+    }
+
+    fn matches_tab(&self, tab: usize) -> bool {
+        match tab {
+            1 => self.kind == Kind::Video,
+            2 => self.kind == Kind::Audio,
+            3 => self.kind == Kind::Image,
+            4 => self.playlist.is_some(),
+            _ => true,
+        }
+    }
+}
+
+/// Bumps per menu id whenever a menu closes, so the next one opens fresh without clobbering siblings.
+#[derive(Default)]
+pub(crate) struct MenuEpochs(HashMap<&'static str, u64>);
+
+impl MenuEpochs {
+    pub(crate) fn get(&self, id: &'static str) -> u64 {
+        self.0.get(id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn bump(&mut self, id: &'static str) -> u64 {
+        let entry = self.0.entry(id).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
     }
 }
 
@@ -338,6 +910,226 @@ struct Note {
     at: Instant,
 }
 
+#[derive(Default)]
+struct TickSignalState {
+    notified: bool,
+    waker: Option<Waker>,
+}
+
+#[derive(Default)]
+struct TickSignal(Mutex<TickSignalState>);
+
+impl TickSignal {
+    fn notify(&self) {
+        let waker = {
+            let mut state = self.0.lock().unwrap();
+            state.notified = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn wait(&self) -> impl Future<Output = ()> + '_ {
+        std::future::poll_fn(move |cx| {
+            let mut state = self.0.lock().unwrap();
+            if state.notified {
+                state.notified = false;
+                return Poll::Ready(());
+            }
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+    }
+}
+
+pub(crate) struct WallpaperView {
+    path: Option<PathBuf>,
+    static_id: Option<SharedString>,
+    background_playback: Option<background::BackgroundPlayback>,
+    background_update: Option<background::PlaybackUpdate>,
+    background_version: u64,
+    background_dim: &'static str,
+    waiter_generation: u64,
+}
+
+impl WallpaperView {
+    fn new(
+        path: Option<PathBuf>,
+        background_dim: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe_window_activation(window, |this, window, _| {
+            if let Some(playback) = &this.background_playback {
+                playback.set_active(window.is_window_active());
+            }
+        })
+        .detach();
+        let mut this = Self {
+            path: None,
+            static_id: None,
+            background_playback: None,
+            background_update: None,
+            background_version: 0,
+            background_dim,
+            waiter_generation: 0,
+        };
+        this.sync(path, background_dim, false, window, cx);
+        this
+    }
+
+    fn sync(
+        &mut self,
+        path: Option<PathBuf>,
+        dim: &'static str,
+        force_restart: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let valid_path = path.filter(|p| p.is_file());
+        self.background_dim = dim;
+        if let Some(ref p) = valid_path
+            && !force_restart
+            && self.path.as_ref() == Some(p)
+            && (!background::may_animate(p)
+                || self
+                    .background_playback
+                    .as_ref()
+                    .is_some_and(|bg| bg.path() == p))
+        {
+            cx.notify();
+            return;
+        }
+        if valid_path.is_none() && self.path.is_none() && self.background_playback.is_none() {
+            return;
+        }
+
+        self.background_playback = None;
+        self.waiter_generation = self.waiter_generation.wrapping_add(1);
+        if let Some(background::PlaybackUpdate::Frame(old)) = self.background_update.take() {
+            let _ = window.drop_image(old);
+        }
+        self.background_version = 0;
+        self.path = valid_path;
+        self.static_id = self
+            .path
+            .as_ref()
+            .map(|p| SharedString::from(format!("wallpaper:{}", p.display())));
+        let animated = self.path.as_ref().filter(|p| background::may_animate(p));
+        if let Some(path) = animated {
+            self.background_playback = Some(background::BackgroundPlayback::start(
+                path.clone(),
+                window.is_window_active(),
+            ));
+            self.spawn_frame_listener(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn spawn_frame_listener(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.waiter_generation;
+        cx.spawn_in(window, async move |this: WeakEntity<WallpaperView>, cx| {
+            loop {
+                let wait_fut = match this.read_with(cx, |view, _| {
+                    if view.waiter_generation != generation {
+                        return None;
+                    }
+                    view.background_playback
+                        .as_ref()
+                        .map(|pb| pb.wait_for_update(view.background_version))
+                }) {
+                    Ok(Some(fut)) => fut,
+                    _ => break,
+                };
+                if !wait_fut.await {
+                    break;
+                }
+                let keep_going = this.update_in(cx, |view, window, cx| {
+                    if view.waiter_generation != generation {
+                        return false;
+                    }
+                    let Some(playback) = &view.background_playback else {
+                        return false;
+                    };
+                    if let Some(update) = playback.take_if_newer(&mut view.background_version) {
+                        let is_static = matches!(update, background::PlaybackUpdate::Static);
+                        if let Some(background::PlaybackUpdate::Frame(old)) =
+                            view.background_update.replace(update)
+                        {
+                            let _ = window.drop_image(old);
+                        }
+                        cx.notify();
+                        return !is_static;
+                    }
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_dim(&mut self, dim: &'static str, cx: &mut Context<Self>) {
+        self.background_dim = dim;
+        cx.notify();
+    }
+
+    pub(crate) fn has_playback(&self) -> bool {
+        self.background_playback.is_some()
+    }
+
+    pub(crate) fn has_update(&self) -> bool {
+        self.background_update.is_some()
+    }
+
+    pub(crate) fn is_animated_frame(&self) -> bool {
+        matches!(self.background_update, Some(background::PlaybackUpdate::Frame(_)))
+    }
+}
+
+impl Render for WallpaperView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let image = self.path.as_ref().and_then(|path| {
+            if let Some(background::PlaybackUpdate::Frame(frame)) = &self.background_update {
+                Some(
+                    img(gpui_kit::ImageSource::Render(frame.clone()))
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element(),
+                )
+            } else if self.background_playback.is_none()
+                || matches!(self.background_update, Some(background::PlaybackUpdate::Static))
+            {
+                let id = self
+                    .static_id
+                    .clone()
+                    .unwrap_or_else(|| SharedString::from(format!("wallpaper:{}", path.display())));
+                Some(
+                    img(path.clone())
+                        .id(id)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element(),
+                )
+            } else {
+                None
+            }
+        });
+        let veil = cx
+            .theme()
+            .background
+            .opacity(settings::veil(self.background_dim, cx.theme().is_dark()));
+        div().size_full().relative().when_some(image, |root, image| {
+            root.child(image)
+                .child(div().absolute().inset_0().bg(veil))
+        })
+    }
+}
+
 pub struct Lupo {
     one_click: bool,
     kind: Kind,
@@ -346,7 +1138,9 @@ pub struct Lupo {
     audio_format: &'static str,
     pub(crate) image_format: &'static str,
     /// Bumped per menu id whenever a menu closes, so the next one opens fresh without clobbering siblings
-    menu_epochs: HashMap<&'static str, u64>,
+    menu_epochs: MenuEpochs,
+    /// Advisory lock held on `partial/<pid>/.lock` so sibling instances never delete active partials
+    _run_lock: Option<std::fs::File>,
     show_changelog: bool,
     /// The product tour's current step; `None` while it isn't running
     tour_step: Option<usize>,
@@ -355,9 +1149,7 @@ pub struct Lupo {
     save_to: PathBuf,
     /// Drawn behind the app, under a veil set by `Settings::background_dim`
     background_image: Option<PathBuf>,
-    video_bg: Option<background::VideoBackground>,
-    video_frame: Option<Arc<gpui_kit::RenderImage>>,
-    video_frame_version: u64,
+    wallpaper: Entity<WallpaperView>,
     /// Settings → advanced: connectors and Instagram, see `refresh_sites`
     sites: Vec<settings::Site>,
     /// The site whose sign-in window is open from Settings
@@ -377,11 +1169,12 @@ pub struct Lupo {
     search: Entity<InputState>,
     /// Focused at start so Cmd/Ctrl+V reaches `PasteLink`; clicking the window takes it back from the search box
     focus: FocusHandle,
-    /// Lowercased search text, kept in sync with `search`
+    /// Search text, kept in sync with `search`
     query: String,
     sort: &'static str,
     /// Total download speed at each tick for the status bar graph, the last 30 s
-    speeds: Vec<f64>,
+    speeds: VecDeque<f64>,
+    tick_signal: Arc<TickSignal>,
 }
 
 /// What the status bar sums over the queued and running downloads.
@@ -396,31 +1189,28 @@ struct Totals {
 impl Lupo {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let saved = settings::load();
-        // Lookups from the last run; their video links have expired
-        if let Some(dir) = download::info_dir() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-        // Partial files of the last run: its list is gone, so nothing can continue them
-        let _ = std::fs::remove_dir_all(download::partial_dir());
+        let run_lock = prepare_run_dirs(&download::partial_dir(), download::info_dir().as_deref(), std::process::id());
         let pick = |key, choices: &[&'static str], default| settings::pick(&saved, key, choices, default);
         let home = PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default());
         i18n::set(pick("language", &i18n::LANGUAGES, "english"));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("search")));
         cx.subscribe_in(&search, window, |this, state, event: &InputEvent, _, cx| {
             if let InputEvent::Change = event {
-                this.query = state.read(cx).value().to_lowercase();
+                this.query = state.read(cx).value().to_string();
                 cx.notify();
             }
         })
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let settings = settings::Settings::from_saved(&saved);
+        let background_image = saved.get("background_image").map(PathBuf::from).filter(|p| p.is_file());
+        let wallpaper = cx.new(|cx| WallpaperView::new(background_image.clone(), settings.background_dim, window, cx));
+        let tick_signal = Arc::new(TickSignal::default());
         let mut this = Self {
             focus,
-            background_image: saved.get("background_image").map(PathBuf::from).filter(|p| p.is_file()),
-            video_bg: None,
-            video_frame: None,
-            video_frame_version: 0,
+            background_image,
+            wallpaper,
             sites: Vec::new(),
             site_sign_in: None,
             setup: tools::Report::default(),
@@ -429,11 +1219,13 @@ impl Lupo {
             search,
             query: String::new(),
             sort: "newest",
-            speeds: Vec::new(),
+            speeds: VecDeque::new(),
+            tick_signal: Arc::clone(&tick_signal),
             one_click: saved.get("one_click").is_some_and(|v| v == "true"),
             kind: Kind::from_label(pick("kind", &KINDS, "video")),
             image_format: pick("image_format", &IMAGE_FORMATS, "original"),
-            menu_epochs: HashMap::new(),
+            menu_epochs: MenuEpochs::default(),
+            _run_lock: run_lock,
             show_changelog: false,
             tour_step: None,
             toured: saved.get("toured").is_some_and(|v| v == "true"),
@@ -443,18 +1235,20 @@ impl Lupo {
             save_to: saved.get("save_to").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or(home.join("Downloads")),
             tab: 0,
             items: Vec::new(),
-            settings: settings::Settings::from_saved(&saved),
+            settings,
             page: Page::Downloads,
             section: 0,
             pending: None,
             ytdlp_ready: false,
         };
-        this.sync_background(window, cx);
         this.refresh_sites();
         update::clean_up();
         let check = this.settings.update_ytdlp && std::env::var_os("LUPO_NO_UPDATE").is_none();
         let report = this.setup.clone();
         let setup = cx.background_executor().spawn(async move {
+            if let Some(dir) = engine::dedup::content_store_dir() {
+                let _ = engine::dedup::ContentStore::new(dir).gc();
+            }
             let lupo = if check { update::run(&report) } else { update::Update::None };
             // After an update, the new version sets up the dependencies when it starts
             let outcome = match lupo {
@@ -472,13 +1266,15 @@ impl Lupo {
                     return;
                 }
                 this.ytdlp_ready = true;
-                let retry_video = this.video_frame.is_none() && outcome.installed.contains(&"ffmpeg");
+                let retry_video = !this.wallpaper.read(cx).has_update() && outcome.installed.contains(&"ffmpeg");
                 this.setup_finished(lupo, outcome);
                 if retry_video {
-                    this.video_bg = None;
+                    this.sync_background_force(true, window, cx);
+                } else {
+                    this.sync_background(window, cx);
                 }
-                this.sync_background(window, cx);
                 this.pump();
+                this.wake_tick();
                 cx.notify();
             })
             .ok();
@@ -490,28 +1286,18 @@ impl Lupo {
         // Copies download progress from the worker threads into the view
         cx.spawn_in(window, async move |this: WeakEntity<Lupo>, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let idle = match this.read_with(cx, |this, _| this.is_idle()) {
+                    Ok(idle) => idle,
+                    Err(_) => break,
+                };
+                if idle {
+                    tick_signal.wait().await;
+                } else {
+                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                }
                 if this.update_in(cx, |this, _, cx| this.tick(cx)).is_err() {
                     break;
                 }
-            }
-        })
-        .detach();
-        cx.spawn_in(window, async move |this, cx| {
-            while let Ok(has_video) = this.update_in(cx, |this, window, cx| {
-                let Some(bg) = &this.video_bg else {
-                    return false;
-                };
-                bg.set_active(window.is_window_active() && !cx.reduce_motion());
-                if let Some(frame) = bg.take_if_newer(&mut this.video_frame_version) {
-                    if let Some(old) = this.video_frame.replace(frame) {
-                        let _ = window.drop_image(old);
-                    }
-                    cx.notify();
-                }
-                true
-            }) {
-                cx.background_executor().timer(Duration::from_millis(if has_video { 40 } else { 250 })).await;
             }
         })
         .detach();
@@ -519,48 +1305,65 @@ impl Lupo {
     }
 
     pub(crate) fn menu_epoch(&self, id: &'static str) -> u64 {
-        self.menu_epochs.get(id).copied().unwrap_or(0)
+        self.menu_epochs.get(id)
     }
 
     pub(crate) fn bump_menu(&mut self, id: &'static str) {
-        let entry = self.menu_epochs.entry(id).or_insert(0);
-        *entry = entry.wrapping_add(1);
+        self.menu_epochs.bump(id);
+    }
+
+    pub(crate) fn format_options(&self, kind: Kind) -> (&'static [&'static str], &'static str, &'static str) {
+        match kind {
+            Kind::Audio => (&AUDIO_FORMATS, self.audio_format, "audio"),
+            Kind::Image => (&IMAGE_FORMATS, self.image_format, "image"),
+            Kind::Video | Kind::File => (&VIDEO_FORMATS, self.video_format, "video"),
+        }
+    }
+
+    pub(crate) fn set_format(&mut self, kind: Kind, format: &'static str) {
+        match kind {
+            Kind::Audio => self.audio_format = format,
+            Kind::Image => self.image_format = format,
+            Kind::Video | Kind::File => self.video_format = format,
+        }
     }
 
     pub(crate) fn sync_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let video = self.background_image.as_ref().filter(|p| p.is_file() && background::is_video(p));
-        if let Some(path) = video
-            && self.video_bg.as_ref().is_some_and(|bg| bg.path() == path)
-        {
-            return;
-        }
+        self.sync_background_force(false, window, cx);
+    }
 
-        self.video_bg = None;
-        if let Some(old) = self.video_frame.take() {
-            let _ = window.drop_image(old);
-        }
-        self.video_frame_version = 0;
-        if let Some(path) = video {
-            let bg = background::VideoBackground::start(path.clone());
-            bg.set_active(window.is_window_active() && !cx.reduce_motion());
-            self.video_bg = Some(bg);
-        }
+    fn sync_background_force(&mut self, force_restart: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.background_image.clone().filter(|p| p.is_file());
+        self.background_image = path.clone();
+        let dim = self.settings.background_dim;
+        self.wallpaper.update(cx, |wp, cx| wp.sync(path, dim, force_restart, window, cx));
+    }
+
+    fn is_idle(&self) -> bool {
+        self.ytdlp_ready
+            && self.notes.is_empty()
+            && self.speeds.is_empty()
+            && self.items.iter().all(|i| i.child.is_some() && i.reported)
+    }
+
+    fn wake_tick(&self) {
+        self.tick_signal.notify();
     }
 
     fn visible(&self) -> impl Iterator<Item = (usize, &Item)> {
-        self.items.iter().enumerate().filter(move |(_, item)| match self.tab {
-            1 => item.kind == Kind::Video,
-            2 => item.kind == Kind::Audio,
-            3 => item.kind == Kind::Image,
-            4 => item.playlist.is_some(),
-            _ => true,
-        } && (self.query.is_empty() || {
-            let title = item.job.lock().unwrap().title.to_lowercase();
-            title.contains(&self.query) || item.task.url.to_lowercase().contains(&self.query)
-        }))
+        self.items.iter().enumerate().filter(move |(_, item)| {
+            item.matches_tab(self.tab)
+                && (self.query.is_empty() || {
+                    let title = &item.job.lock().unwrap().title;
+                    contains_ignore_case(title, &self.query) || contains_ignore_case(&item.task.url, &self.query)
+                })
+        })
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        if self.is_idle() {
+            return;
+        }
         // The progress card reads `setup` when it draws
         let mut changed = self.setup.lock().unwrap().is_some();
         // Notifications leave on their own; errors stay longer
@@ -593,7 +1396,7 @@ impl Lupo {
             // ponytail: in-app cards only; OS notifications need the app bundle (later)
             match &job.state {
                 State::Done(_) if self.settings.notify => news.push((Mark::Done, t("downloaded").to_string(), title)),
-                State::Failed(err) => news.push((Mark::Error, title, t(err).to_string())),
+                State::Failed(err) => news.push((Mark::Error, title, safe_ui_error(t(err), t("download failed")))),
                 State::Skipped => news.push((Mark::Info, t("already downloaded").to_string(), title)),
                 _ => {}
             }
@@ -606,9 +1409,9 @@ impl Lupo {
         if totals.active == 0 {
             self.speeds.clear();
         } else {
-            self.speeds.push(if totals.running > 0 { totals.speed } else { 0. });
+            self.speeds.push_back(if totals.running > 0 { totals.speed } else { 0. });
             if self.speeds.len() > 120 {
-                self.speeds.remove(0);
+                self.speeds.pop_front();
             }
         }
         if changed {
@@ -637,21 +1440,31 @@ impl Lupo {
         t
     }
 
-    /// Starts queued downloads while fewer than "downloads at once" are running.
+    /// Starts queued downloads in FIFO order while fewer than "downloads at once" are running.
     fn pump(&mut self) {
         if !self.ytdlp_ready {
             return;
         }
         let limit: usize = self.settings.simultaneous.parse().unwrap_or(2);
-        let running = self.items.iter().filter(|i| i.child.is_some() && !i.finished()).count();
-        for item in self.items.iter_mut().filter(|i| i.child.is_none()).take(limit.saturating_sub(running)) {
+        let running = self
+            .items
+            .iter()
+            .filter(|i| i.child.as_ref().is_some_and(download::has_worker) && !i.finished())
+            .count();
+        for item in self
+            .items
+            .iter_mut()
+            .rev()
+            .filter(|i| i.child.is_none())
+            .take(limit.saturating_sub(running))
+        {
             item.child = Some(download::start_job(item.task.clone(), &self.settings, item.job.clone(), item.previous.take()));
         }
     }
 
     fn enqueue(&mut self, url: String, kind: Kind, height: Option<u32>, playlist: Option<SharedString>, extra: Extra) {
         // Two copies at once write the same file names and break each other
-        if self.items.iter().any(|i| i.task.url == url && !i.finished()) {
+        if !can_enqueue(&self.items, &url) {
             self.notify(false, Mark::Info, t("already downloading"), url);
             return;
         }
@@ -673,11 +1486,11 @@ impl Lupo {
         };
         let native_file = matches!(engine, EngineKind::Image | EngineKind::Direct);
         let dir = match &playlist {
-            Some(name) if self.settings.playlist_folder => self.save_to.join(download::safe_folder(name)),
+            Some(name) if self.settings.playlist_folder => self.save_to.join(engine::safe_filename(name, "playlist")),
             _ => self.save_to.clone(),
         };
         self.next_id += 1;
-        let temp = download::partial_dir().join(self.next_id.to_string());
+        let temp = run_partial_dir().join(self.next_id.to_string());
         let mut req = download::Request { url: url.clone(), audio, height, format, dir, temp, info_json: None };
         let url_args = download::args(&req, &self.settings);
         req.info_json = extra.info_json;
@@ -721,17 +1534,11 @@ impl Lupo {
             },
         );
         // A new row hidden by the current tab would look like nothing happened
-        let visible_in_tab = match self.tab {
-            1 => self.items[0].kind == Kind::Video,
-            2 => self.items[0].kind == Kind::Audio,
-            3 => self.items[0].kind == Kind::Image,
-            4 => self.items[0].playlist.is_some(),
-            _ => true,
-        };
-        if !visible_in_tab {
+        if !self.items[0].matches_tab(self.tab) {
             self.tab = 0;
         }
         self.pump();
+        self.wake_tick();
     }
 
     /// Smart mode on: download right away with the toolbar choices. Off: open the dialog first.
@@ -766,7 +1573,7 @@ impl Lupo {
                 let h = height(this.quality).filter(|_| this.kind == Kind::Video);
                 match result {
                     Ok((url, found)) => this.enqueue_fetched(url, this.kind, h, found, None),
-                    Err(err) => this.notify(false, Mark::Error, t("download failed"), t(&err)),
+                    Err(err) => this.notify(false, Mark::Error, t("download failed"), safe_ui_error(t(&err), t("download failed"))),
                 }
                 cx.notify();
             })
@@ -846,18 +1653,77 @@ fn looks_like_playlist(url: &str) -> bool {
     ["list=", "/playlist", "/sets/", "/album/", "/@", "/channel/", "/c/", "/user/"].iter().any(|p| url.contains(p))
 }
 
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    let rest = &needle[1..];
+    let limit = hay.len() - needle.len();
+    for i in 0..=limit {
+        let b = hay[i];
+        if (b == first_lo || b == first_hi)
+            && hay[i + 1..i + needle.len()].eq_ignore_ascii_case(rest)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The total speed over the last 30 s as 20 block characters, like a terminal sparkline.
 /// Each character is the average of 6 ticks (1.5 s). Like `spark`, it runs from the slowest
 /// to the fastest block, so a steady speed still shows its ups and downs.
-fn sparkline(speeds: &[f64]) -> String {
+fn sparkline_slices(front: &[f64], back: &[f64]) -> String {
     const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let buckets: Vec<f64> = speeds.chunks(6).map(|c| c.iter().sum::<f64>() / c.len() as f64).collect();
-    let lo = buckets.iter().cloned().fold(f64::MAX, f64::min);
-    let hi = buckets.iter().cloned().fold(0., f64::max);
+    let mut buckets = [0.0f64; 20];
+    let mut n = 0usize;
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for &v in front.iter().chain(back.iter()) {
+        sum += v;
+        count += 1;
+        if count == 6 {
+            if n < 20 {
+                buckets[n] = sum / 6.0;
+                n += 1;
+            }
+            sum = 0.0;
+            count = 0;
+        }
+    }
+    if count > 0 && n < 20 {
+        buckets[n] = sum / count as f64;
+        n += 1;
+    }
+    let slice = &buckets[..n];
+    let lo = slice.iter().copied().fold(f64::MAX, f64::min);
+    let hi = slice.iter().copied().fold(0., f64::max);
     let level = |b: f64| if hi - lo < 1. { 3 } else { ((b - lo) / (hi - lo) * 7.).round() as usize };
-    let line: String = buckets.iter().map(|&b| BLOCKS[level(b)]).collect();
-    // Padded on the left so the line grows from the right and keeps its width
-    format!("{line:▁>20}")
+    let mut out = String::with_capacity(20 * 3);
+    for _ in n..20 {
+        out.push('▁');
+    }
+    for &b in slice {
+        out.push(BLOCKS[level(b)]);
+    }
+    out
+}
+
+#[cfg(test)]
+fn sparkline(speeds: &[f64]) -> String {
+    sparkline_slices(speeds, &[])
+}
+
+fn sparkline_deque(speeds: &VecDeque<f64>) -> String {
+    let (front, back) = speeds.as_slices();
+    sparkline_slices(front, back)
 }
 
 /// The one card style, for the setup progress and every notification.
@@ -914,16 +1780,116 @@ fn open(path: &std::path::Path) {
     let _ = Command::new("xdg-open").arg(path).spawn();
 }
 
+/// Returns the deepest existing ancestor of `path` so revealing a deleted file still opens its folder.
+fn reveal_target(mut path: &Path) -> &Path {
+    while !path.exists() {
+        match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => path = parent,
+            None => break,
+        }
+    }
+    path
+}
+
 /// Shows the file in Finder / Explorer.
-fn reveal(path: &std::path::Path) {
-    // Deleted since the last render: Finder would follow it into the Trash, so open the folder instead
-    let path = if path.exists() { path } else { path.parent().unwrap_or(path) };
+fn reveal(path: &Path) {
+    let target = reveal_target(path);
     #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg("-R").arg(path).spawn();
+    let _ = Command::new("open").arg("-R").arg(target).spawn();
     #[cfg(windows)]
-    let _ = Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+    let _ = Command::new("explorer").arg(format!("/select,{}", target.display())).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
+    let _ = Command::new("xdg-open").arg(if target.is_dir() { target } else { target.parent().unwrap_or(target) }).spawn();
+}
+
+pub(crate) fn safe_ui_error(err: &str, fallback: &str) -> String {
+    download::clean_error(err).unwrap_or_else(|| fallback.to_string())
+}
+
+fn can_enqueue(items: &[Item], url: &str) -> bool {
+    !items.iter().any(|i| i.task.url == url && !i.finished())
+}
+
+fn run_partial_dir() -> PathBuf {
+    download::partial_dir().join(std::process::id().to_string())
+}
+
+fn run_info_dir() -> Option<PathBuf> {
+    Some(download::info_dir()?.join(std::process::id().to_string()))
+}
+
+/// Gives this process its own `partial/<pid>` and `info/<pid>` subdirs and cleans only
+/// stale sibling PID dirs whose advisory file lock can be acquired (never deleting active siblings).
+fn prepare_run_dirs(partial_root: &Path, info_root: Option<&Path>, pid: u32) -> Option<std::fs::File> {
+    use std::fs::{self, OpenOptions};
+    let my_partial = partial_root.join(pid.to_string());
+    fs::create_dir_all(&my_partial).ok()?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(my_partial.join(".lock"))
+        .ok()?;
+    if lock.try_lock().is_err() {
+        return None;
+    }
+    if let Ok(entries) = fs::read_dir(&my_partial) {
+        for entry in entries.flatten() {
+            if entry.file_name() == ".lock" {
+                continue;
+            }
+            let path = entry.path();
+            let _ = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+        }
+    }
+    if let Some(info_root) = info_root {
+        let my_info = info_root.join(pid.to_string());
+        let _ = fs::remove_dir_all(&my_info);
+        let _ = fs::create_dir_all(&my_info);
+    }
+    if let Ok(entries) = fs::read_dir(partial_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            if name_str.parse::<u32>().ok().is_none_or(|other| other == pid) {
+                continue;
+            }
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let stale = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join(".lock"))
+                .ok()
+                .and_then(|file| file.try_lock().ok().map(|()| file));
+            if let Some(stale_lock) = stale {
+                drop(stale_lock);
+                let _ = fs::remove_dir_all(&dir);
+                if let Some(info_root) = info_root {
+                    let _ = fs::remove_dir_all(info_root.join(name_str));
+                }
+            }
+        }
+    }
+    Some(lock)
+}
+
+impl Drop for Lupo {
+    fn drop(&mut self) {
+        for item in &mut self.items {
+            if let Some(child) = item.child.take().filter(download::has_worker) {
+                download::stop(&child, &item.job);
+            }
+        }
+        drop(self._run_lock.take());
+        let _ = std::fs::remove_dir_all(run_partial_dir());
+        if let Some(dir) = run_info_dir() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 /// Dimmed backdrop with a centered panel; a click outside the panel calls `close`.
@@ -957,6 +1923,59 @@ pub(crate) fn modal(panel: Div, close: fn(&mut Lupo), cx: &mut Context<Lupo>) ->
         )
 }
 
+/// Shared epoch-scoped dropdown button builder so closing one menu never clobbers siblings.
+pub(crate) fn menu_button(
+    id: &'static str,
+    current: &str,
+    epoch: u64,
+    view: WeakEntity<Lupo>,
+    configure: impl FnOnce(Button) -> Button,
+    build_menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+) -> impl IntoElement {
+    let closed = view;
+    // A new id per value and per close: the toolkit caches the menu under the button's id
+    configure(Button::new(SharedString::from(format!("{id}:{current}:{epoch}"))).dropdown_caret(true))
+        .dropdown_menu(build_menu)
+        .on_open_change(move |open, _, cx| {
+            if !*open {
+                closed
+                    .update(cx, |this, cx| {
+                        this.bump_menu(id);
+                        cx.notify();
+                    })
+                    .ok();
+            }
+        })
+}
+
+pub(crate) fn add_choice_items<F>(
+    mut menu: PopupMenu,
+    choices: &'static [&'static str],
+    current: &'static str,
+    view: WeakEntity<Lupo>,
+    apply: F,
+) -> PopupMenu
+where
+    F: Fn(&mut Lupo, &'static str, &mut Window, &mut Context<Lupo>) + Copy + 'static,
+{
+    for &choice in choices {
+        let view = view.clone();
+        menu = menu.item(
+            PopupMenuItem::new(t(choice))
+                .checked(choice == current)
+                .on_click(move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        apply(this, choice, window, cx);
+                        this.save();
+                        cx.notify();
+                    })
+                    .ok();
+                }),
+        );
+    }
+    menu
+}
+
 /// A 4K-style toolbar picker: dim label, bright value, caret, popup menu of choices.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn picker(
@@ -971,42 +1990,25 @@ pub(crate) fn picker(
     cx: &App,
 ) -> impl IntoElement {
     let muted = cx.theme().muted_foreground;
-    let closed = view.clone();
-    // A new id per value and per close: the toolkit caches the menu under the button's id
-    Button::new(SharedString::from(format!("{id}:{current}:{epoch}")))
-        .ghost()
-        .small()
-        .dropdown_caret(true)
-        .child(div().text_color(muted).child(t(label)))
-        // The button's gap is narrower than a space; ml_1 makes "label value" read as two words
-        .child(div().ml_1().child(t(&value).to_string()))
-        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-            for &choice in choices {
-                let view = view.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(t(choice))
-                        .checked(choice == current)
-                        .on_click(move |_, _, cx| {
-                            view.update(cx, |this, cx| {
-                                apply(this, choice);
-                                this.save();
-                                cx.notify();
-                            })
-                            .ok();
-                        }),
-                );
-            }
-            menu
-        })
-        .on_open_change(move |open, _, cx| {
-            if !*open {
-                closed.update(cx, |this, cx| {
-                    this.bump_menu(id);
-                    cx.notify();
-                })
-                .ok();
-            }
-        })
+    let menu_view = view.clone();
+    menu_button(
+        id,
+        current,
+        epoch,
+        view,
+        move |b| {
+            b.ghost()
+                .small()
+                .child(div().text_color(muted).child(t(label)))
+                // The button's gap is narrower than a space; ml_1 makes "label value" read as two words
+                .child(div().ml_1().child(t(&value).to_string()))
+        },
+        move |menu, _, _| {
+            add_choice_items(menu, choices, current, menu_view.clone(), move |this, choice, _, _| {
+                apply(this, choice);
+            })
+        },
+    )
 }
 
 fn duration(seconds: f64) -> String {
@@ -1035,10 +2037,11 @@ impl Lupo {
     fn toolbar(&self, cx: &mut Context<Self>) -> Div {
         let view = cx.entity().downgrade();
         let shown_kind = toolbar_kind(self.tab, self.kind);
-        let (formats, format, format_id): (&'static [&'static str], _, &'static str) = match shown_kind {
-            Kind::Audio => (&AUDIO_FORMATS, self.audio_format, "format-audio"),
-            Kind::Image => (&IMAGE_FORMATS, self.image_format, "format-image"),
-            _ => (&VIDEO_FORMATS, self.video_format, "format-video"),
+        let (formats, format, suffix) = self.format_options(shown_kind);
+        let format_id = match suffix {
+            "audio" => "format-audio",
+            "image" => "format-image",
+            _ => "format-video",
         };
         div()
             .flex()
@@ -1100,11 +2103,7 @@ impl Lupo {
                     formats,
                     format,
                     view.clone(),
-                    |this, v| match toolbar_kind(this.tab, this.kind) {
-                        Kind::Audio => this.audio_format = v,
-                        Kind::Image => this.image_format = v,
-                        _ => this.video_format = v,
-                    },
+                    |this, v| this.set_format(toolbar_kind(this.tab, this.kind), v),
                     self.menu_epoch(format_id),
                     cx,
                 ))
@@ -1151,7 +2150,7 @@ impl Lupo {
                 }
                 (m.join(" · "), false)
             }
-            State::Failed(err) => (t(err).to_string(), true),
+            State::Failed(err) => (safe_ui_error(t(err), t("download failed")), true),
             State::Stopped => (t("stopped").into(), false),
             State::Skipped => (t("already downloaded").into(), false),
             State::Paused => match job.total {
@@ -1283,7 +2282,7 @@ impl Lupo {
         if !outcome.errors.is_empty() {
             self.notify(true, Mark::Error, t("couldn't get the dependencies"), t("check your internet connection and restart lupo"));
         } else if let update::Update::Failed(err) = lupo {
-            self.notify(true, Mark::Error, t("couldn't update lupo"), err);
+            self.notify(true, Mark::Error, t("couldn't update lupo"), safe_ui_error(&err, t("check your internet connection and restart lupo")));
         } else if let update::Update::Available(new) = lupo {
             self.notify(true, Mark::Info, t("a new lupo is out"), tf("version {}: update it the way you installed it", &[&new]));
         } else if std::env::args().any(|a| a == "--updated") {
@@ -1307,6 +2306,7 @@ impl Lupo {
         if self.notes.len() > 4 {
             self.notes.remove(0);
         }
+        self.wake_tick();
     }
 
     /// Bottom right: notifications, then the setup's progress. While something downloads, the
@@ -1375,43 +2375,85 @@ impl Lupo {
         (job.thumb, job.title) = (thumb, title);
         drop(job);
         self.pump();
+        self.wake_tick();
     }
 
     /// The row's buttons and ⋮ menu. Takes the item's id: rows can move between drawing and the click.
     fn job_action(&mut self, id: u64, action: &str) {
-        let Some(ix) = self.items.iter().position(|i| i.id == id) else { return };
-        let item = &mut self.items[ix];
-        match (action, &item.child) {
-            ("resume", _) => return self.restart(ix),
-            ("show in folder", _) => {
-                if let State::Done(path) = &item.job.lock().unwrap().state {
-                    reveal(path);
-                }
-                return;
+        match apply_row_action(&mut self.items, id, action) {
+            RowActionOutcome::Restart(ix) => self.restart(ix),
+            RowActionOutcome::ShowInFolder(path) => reveal(&path),
+            RowActionOutcome::Removed => {
+                self.pump();
+                self.wake_tick();
             }
-            ("remove from list", child) => {
-                if let Some(child) = child {
-                    download::stop(child, &item.job);
+            RowActionOutcome::Continue => {
+                if self.items.iter().any(|i| i.id == id) {
+                    self.wake_tick();
                 }
-                self.items.remove(ix);
-                return;
             }
-            ("cancel", Some(child)) => download::cancel(child, &item.job, item.task.temp.clone()),
-            ("stop", Some(child)) => download::stop(child, &item.job),
-            ("pause", Some(child)) => download::pause(child, &item.job),
-            ("stop and save", Some(child)) => download::stop_and_save(child),
-            ("cancel" | "stop", None) => item.job.lock().unwrap().state = State::Stopped,
-            _ => {}
         }
-        // Keeps pump() from starting it again
-        item.child.get_or_insert_default();
     }
+}
+
+enum RowActionOutcome {
+    Continue,
+    Restart(usize),
+    Removed,
+    ShowInFolder(PathBuf),
+}
+
+fn apply_row_action(items: &mut Vec<Item>, id: u64, action: &str) -> RowActionOutcome {
+    let Some(ix) = items.iter().position(|i| i.id == id) else {
+        return RowActionOutcome::Continue;
+    };
+    let item = &mut items[ix];
+    match (action, &item.child) {
+        ("resume", _) => return RowActionOutcome::Restart(ix),
+        ("show in folder", _) => {
+            if let State::Done(path) = &item.job.lock().unwrap().state {
+                return RowActionOutcome::ShowInFolder(path.clone());
+            }
+            return RowActionOutcome::Continue;
+        }
+        ("remove from list", _) => {
+            let temp = item.task.temp.clone();
+            let worker = item
+                .child
+                .take()
+                .filter(download::has_worker)
+                .or_else(|| item.previous.take().filter(download::has_worker));
+            match worker {
+                Some(handle) => download::cancel(&handle, &item.job, temp),
+                None => {
+                    let _ = std::fs::remove_dir_all(&temp);
+                }
+            }
+            items.remove(ix);
+            return RowActionOutcome::Removed;
+        }
+        ("cancel", Some(child)) if download::has_worker(child) => {
+            download::cancel(child, &item.job, item.task.temp.clone());
+        }
+        ("cancel", _) => {
+            item.job.lock().unwrap().state = State::Stopped;
+            let _ = std::fs::remove_dir_all(&item.task.temp);
+        }
+        ("stop", Some(child)) => download::stop(child, &item.job),
+        ("pause", Some(child)) => download::pause(child, &item.job),
+        ("stop and save", Some(child)) => download::stop_and_save(child),
+        ("stop", None) => item.job.lock().unwrap().state = State::Stopped,
+        _ => {}
+    }
+    // Keeps pump() from starting it again
+    item.child.get_or_insert_default();
+    RowActionOutcome::Continue
 }
 
 impl Lupo {
     fn downloads_page(&self, cx: &mut Context<Self>) -> Div {
-        let count = self.visible().count();
         let mut ixs: Vec<usize> = self.visible().map(|(ix, _)| ix).collect();
+        let count = ixs.len();
         // Items are stored newest first
         match self.sort {
             "oldest" => ixs.reverse(),
@@ -1487,18 +2529,9 @@ impl Lupo {
                         } else {
                             t("copy a link, then press paste link")
                         };
-                        list.items_center().justify_center().child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap_4()
-                                // A search with no match stays plain text
-                                .when(self.query.is_empty(), |stack| {
-                                    stack.child(svg().data(EMPTY_CORGI).w(px(160.)).h(px(112.)).text_color(muted).opacity(0.75))
-                                })
-                                .child(div().text_base().text_color(muted).child(prompt)),
-                        )
+                        list.items_center()
+                            .justify_center()
+                            .child(div().text_base().text_color(muted).child(prompt))
                     }),
             )
             .children(status)
@@ -1541,7 +2574,7 @@ impl Lupo {
                         .child(if paused { t("all paused").to_string() } else { tf("{} downloading", &[&active]) })
                         .child(div().flex_1())
                         .child(div().text_color(theme.muted_foreground).child(numbers.join(" · ")))
-                        .when(self.settings.show_speed_graph, |row| row.child(div().text_color(theme.muted_foreground).child(sparkline(&self.speeds)))),
+                        .when(self.settings.show_speed_graph, |row| row.child(div().text_color(theme.muted_foreground).child(sparkline_deque(&self.speeds)))),
                 ),
         )
     }
@@ -1626,18 +2659,6 @@ impl Render for Lupo {
         let tour = (self.page == Page::Downloads && self.pending.is_none()).then(|| self.tour_overlay(cx)).flatten();
         let changelog = self.show_changelog.then(|| self.changelog_modal(cx));
         let cards = self.cards(cx);
-        let wallpaper = self.background_image.clone().filter(|p| p.is_file());
-        let wallpaper = wallpaper.and_then(|path| {
-            if background::is_video(&path) {
-                self.video_frame.clone().map(|frame| {
-                    img(gpui_kit::ImageSource::Render(frame)).size_full().object_fit(ObjectFit::Cover).into_any_element()
-                })
-            } else {
-                let id = SharedString::from(format!("wallpaper:{}", path.display()));
-                Some(img(path).id(id).size_full().object_fit(ObjectFit::Cover).into_any_element())
-            }
-        });
-        let veil = cx.theme().background.opacity(settings::veil(self.settings.background_dim, cx.theme().is_dark()));
         div()
             .track_focus(&self.focus)
             .key_context("Lupo")
@@ -1666,11 +2687,8 @@ impl Render for Lupo {
             .flex()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            // The veil keeps text readable over the wallpaper.
-            .when_some(wallpaper, |root, image| {
-                root.child(div().absolute().inset_0().overflow_hidden().child(image))
-                    .child(div().absolute().inset_0().bg(veil))
-            })
+            // Isolated WallpaperView renders only wallpaper + veil so root Lupo::render() stays idle during playback.
+            .child(div().absolute().inset_0().overflow_hidden().child(self.wallpaper.clone()))
             .child(div().flex_1().min_w_0().flex().flex_col().child(title_bar).child(div().flex_1().min_h_0().child(page)))
             .children(dialog)
             .children(tour)

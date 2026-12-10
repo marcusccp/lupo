@@ -8,13 +8,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, Context, Div, FontWeight, InteractiveElement as _, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::download::{DirectInfo, Fetched, ImageInfo, SignInTarget, browser_sign_in_and_lookup, loaded_connectors, lookup, sign_in_target};
 use crate::engine::{self, CancelFlag, EngineKind, browser, connector, image};
 use crate::i18n::{t, tf};
-use crate::{AUDIO_FORMATS, Extra, IMAGE_FORMATS, Kind, Lupo, QUALITIES, VIDEO_FORMATS, bytes, duration, height, modal, picker};
+use crate::{Extra, Kind, Lupo, QUALITIES, bytes, duration, height, modal, picker};
 
 pub struct Pending {
     pub url: String,
@@ -63,7 +63,6 @@ fn file_rows_keep_the_link_their_engine_can_read() {
         filename: "Name.mp4".into(),
         content_type: None,
         total_bytes: None,
-        accepts_ranges: false,
         auth: Default::default(),
         captured: captured.map(String::from),
     };
@@ -98,6 +97,41 @@ fn mark(on: bool, round: bool, cx: &App) -> Div {
         .justify_center()
         .when(on && round, |d| d.child(div().size(px(6.)).rounded_full().bg(theme.foreground)))
         .when(on && !round, |d| d.child(Icon::new(Lucide::Check).size(px(12.))))
+}
+
+/// Selectable row shared by playlist entries and gallery pictures.
+fn checklist_row(
+    id: (&'static str, usize),
+    ix: usize,
+    title: String,
+    detail: String,
+    on: bool,
+    view: WeakEntity<Lupo>,
+    cx: &App,
+) -> impl gpui_kit::IntoElement {
+    let theme = cx.theme();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .py_1p5()
+        .rounded(theme.radius)
+        .hover(|r| r.bg(theme.secondary))
+        .child(mark(on, false, cx))
+        .child(div().w(px(28.)).text_xs().text_color(theme.muted_foreground).child(format!("{}", ix + 1)))
+        .child(div().flex_1().min_w_0().text_sm().truncate().child(title))
+        .child(div().text_xs().text_color(theme.muted_foreground).child(detail))
+        .on_click(move |_, _, cx| {
+            view.update(cx, |this, cx| {
+                if let Some(on) = this.pending.as_mut().and_then(|p| p.picked.get_mut(ix)) {
+                    *on = !*on;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
 }
 
 impl Lupo {
@@ -208,11 +242,7 @@ impl Lupo {
         let pictures = matches!(found, Some(Fetched::Image(_) | Fetched::Gallery(_)));
         // A plain file is saved as it is, whatever its kind
         let audio = p.kind == Kind::Audio && !file;
-        let (formats, format): (&'static [&'static str], _) = match p.kind {
-            Kind::Audio => (&AUDIO_FORMATS, self.audio_format),
-            Kind::Image => (&IMAGE_FORMATS, self.image_format),
-            Kind::Video | Kind::File => (&VIDEO_FORMATS, self.video_format),
-        };
+        let (formats, format, format_suffix) = self.format_options(p.kind);
         let muted = |text: String| div().text_xs().text_color(theme.muted_foreground).truncate().child(text);
         let (video, list) = match found {
             Some(Fetched::Video(v)) => (Some(v), None),
@@ -259,7 +289,7 @@ impl Lupo {
                             cx.notify();
                         })))
                 } else {
-                    column.child(div().text_xs().text_color(theme.danger).child(t(err).to_string())).when(p.target.is_some(), |column| {
+                    column.child(div().text_xs().text_color(theme.danger).child(crate::safe_ui_error(t(err), t("download failed")))).when(p.target.is_some(), |column| {
                         column.child(Button::new("sign-in").outline().small().mt_2().icon(Lucide::LogIn).label(t("sign in in browser")).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.sign_in_from_dialog(cx);
@@ -357,9 +387,9 @@ impl Lupo {
                 ))
             })
             .when(!file, |o| {
-                let format_id = match p.kind {
-                    Kind::Audio => "dialog-format-audio",
-                    Kind::Image => "dialog-format-image",
+                let format_id = match format_suffix {
+                    "audio" => "dialog-format-audio",
+                    "image" => "dialog-format-image",
                     _ => "dialog-format-video",
                 };
                 o.child(picker(
@@ -368,11 +398,11 @@ impl Lupo {
                     format.into(),
                     formats,
                     format,
-                    view,
-                    |this, v| match this.pending.as_ref().map(|p| p.kind) {
-                        Some(Kind::Audio) => this.audio_format = v,
-                        Some(Kind::Image) => this.image_format = v,
-                        _ => this.video_format = v,
+                    view.clone(),
+                    |this, v| {
+                        if let Some(kind) = this.pending.as_ref().map(|p| p.kind) {
+                            this.set_format(kind, v);
+                        }
                     },
                     self.menu_epoch(format_id),
                     cx,
@@ -398,28 +428,14 @@ impl Lupo {
                 )
             });
 
-        let picture_rows = gallery.iter().flat_map(|g| g.items.iter().enumerate()).map(|(ix, image)| {
-            let on = p.picked.get(ix).copied().unwrap_or(false);
-            div()
-                .id(("picture", ix))
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .py_1p5()
-                .rounded(theme.radius)
-                .hover(|r| r.bg(theme.secondary))
-                .child(mark(on, false, cx))
-                .child(div().w(px(28.)).text_xs().text_color(theme.muted_foreground).child(format!("{}", ix + 1)))
-                .child(div().flex_1().min_w_0().text_sm().truncate().child(image.title.clone()))
-                .child(div().text_xs().text_color(theme.muted_foreground).child(picture_meta(image)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(on) = this.pending.as_mut().and_then(|p| p.picked.get_mut(ix)) {
-                        *on = !*on;
-                    }
-                    cx.notify();
-                }))
-        });
+        let picture_rows: Vec<_> = gallery
+            .iter()
+            .flat_map(|g| g.items.iter().enumerate())
+            .map(|(ix, image)| {
+                let on = p.picked.get(ix).copied().unwrap_or(false);
+                checklist_row(("picture", ix), ix, image.title.clone(), picture_meta(image), on, view.clone(), cx)
+            })
+            .collect();
 
         let qualities = match video {
             Some(v) if !audio => v.qualities.as_slice(),
@@ -448,28 +464,14 @@ impl Lupo {
                     cx.notify();
                 }))
         });
-        let entry_rows = list.iter().flat_map(|l| l.entries.iter().enumerate()).map(|(ix, entry)| {
-            let on = p.picked.get(ix).copied().unwrap_or(false);
-            div()
-                .id(("entry", ix))
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .py_1p5()
-                .rounded(theme.radius)
-                .hover(|r| r.bg(theme.secondary))
-                .child(mark(on, false, cx))
-                .child(div().w(px(28.)).text_xs().text_color(theme.muted_foreground).child(format!("{}", ix + 1)))
-                .child(div().flex_1().min_w_0().text_sm().truncate().child(entry.title.clone()))
-                .child(div().text_xs().text_color(theme.muted_foreground).child(entry.seconds.map(duration).unwrap_or_default()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(on) = this.pending.as_mut().and_then(|p| p.picked.get_mut(ix)) {
-                        *on = !*on;
-                    }
-                    cx.notify();
-                }))
-        });
+        let entry_rows: Vec<_> = list
+            .iter()
+            .flat_map(|l| l.entries.iter().enumerate())
+            .map(|(ix, entry)| {
+                let on = p.picked.get(ix).copied().unwrap_or(false);
+                checklist_row(("entry", ix), ix, entry.title.clone(), entry.seconds.map(duration).unwrap_or_default(), on, view.clone(), cx)
+            })
+            .collect();
 
         let body = div()
             .id("dialog-body")
@@ -610,6 +612,34 @@ impl Lupo {
                 let (url, extra) = direct_row(url, connector, file);
                 self.enqueue(url, kind, None, None, extra);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// B-05: every element/picker id reachable from `dialog` is distinct, including format pickers per kind.
+    #[test]
+    fn dialog_element_ids_are_unique() {
+        let src = include_str!("dialog.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let mut ids = Vec::new();
+        for pat in [".id(\"", "Button::new(\"", "picker(\"", ".id((\"", "Button::new((\""] {
+            for (at, _) in prod.match_indices(pat) {
+                let rest = &prod[at + pat.len()..];
+                if let Some(end) = rest.find('"') {
+                    ids.push(rest[..end].to_string());
+                }
+            }
+        }
+        for fmt_id in ["dialog-format-video", "dialog-format-audio", "dialog-format-image"] {
+            assert!(prod.contains(&format!("\"{fmt_id}\"")), "missing {fmt_id}");
+            ids.push(fmt_id.to_string());
+        }
+        assert!(ids.len() >= 10, "expected >=10 ids in dialog.rs, found {ids:?}");
+        let mut unique = std::collections::HashSet::new();
+        for id in &ids {
+            assert!(unique.insert(id.clone()), "duplicate dialog id: {id:?}");
         }
     }
 }

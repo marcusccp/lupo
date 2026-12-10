@@ -35,6 +35,19 @@ impl Rng {
         ];
         (0..self.below(max + 1)).map(|_| *self.pick(NASTY)).collect()
     }
+
+    /// File and folder names that break filesystems: Windows device names, long runs of 3-byte
+    /// characters (past 255 bytes long before 150 chars), trailing dots or spaces, bidi overrides.
+    pub fn name(&mut self) -> String {
+        match self.below(6) {
+            0 => self.pick(&["CON", "nul", "Com1", "LPT9", "aux.txt", "PRN ", "con.", "CONIN$"]).to_string(),
+            1 => "日".repeat(self.below(200)),
+            2 => format!("{}{}", self.string(20), self.pick(&[" .", ".", " ", ". ."])),
+            3 => "\u{202e}".repeat(self.below(4)) + &self.string(10),
+            4 => format!("{}{}", self.pick(&["CON", "lpt1", "Aux"]), self.pick(&[".mp4", " .txt", "", "."])),
+            _ => self.string(300),
+        }
+    }
 }
 
 /// Runs `f` on many seeds; a failure names the seed so it can be replayed.

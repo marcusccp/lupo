@@ -2,8 +2,13 @@
 //! `t("paste link")` gives that text in the current language.
 
 use std::{
+    collections::HashMap,
     fmt::Display,
-    sync::atomic::{AtomicUsize, Ordering},
+    hash::{BuildHasherDefault, Hasher},
+    sync::{
+        LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 /// Each language's own name, in the column order of TEXT.
@@ -26,9 +31,37 @@ pub fn tf(english: &str, args: &[&dyn Display]) -> String {
     fill(t(english), args)
 }
 
+struct FnvHasher(u64);
+
+impl Default for FnvHasher {
+    fn default() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+}
+
+impl Hasher for FnvHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+    }
+}
+
 fn lookup(language: usize, english: &str) -> &str {
-    // ponytail: linear search of ~150 rows; a map if the app ever draws thousands of strings a frame
-    TEXT.iter().find(|row| row[0] == english).map_or(english, |row| row[language])
+    static INDEX: LazyLock<HashMap<&'static str, usize, BuildHasherDefault<FnvHasher>>> =
+        LazyLock::new(|| {
+            let mut map = HashMap::with_capacity_and_hasher(TEXT.len(), BuildHasherDefault::default());
+            for (ix, row) in TEXT.iter().enumerate() {
+                map.insert(row[0], ix);
+            }
+            map
+        });
+    INDEX.get(english).map_or(english, |&ix| TEXT[ix][language])
 }
 
 fn fill(text: &str, args: &[&dyn Display]) -> String {
@@ -136,9 +169,19 @@ const TEXT: &[[&str; 7]] = &[
     ["download {} items", "descargar {} elementos", "tải {} mục", "{}件をダウンロード", "{} Einträge laden", "下载 {} 项", "скачать: {}"],
     // settings: sections and choices
     ["general", "general", "chung", "一般", "Allgemein", "常规", "общие"],
+    ["appearance", "apariencia", "giao diện", "外観", "Darstellung", "外观", "оформление"],
     ["downloads", "descargas", "tải xuống", "ダウンロード", "Downloads", "下载", "загрузки"],
     ["metadata", "metadatos", "siêu dữ liệu", "メタデータ", "Metadaten", "元数据", "метаданные"],
     ["advanced", "avanzado", "nâng cao", "詳細", "Erweitert", "高级", "ещё"],
+    ["saving", "guardado", "lưu tệp", "保存", "Speichern", "文件保存", "сохранение"],
+    ["naming & app", "nombres y aplicación", "tên tệp và ứng dụng", "ファイル名とアプリ", "Dateinamen und App", "命名与应用", "имена файлов и приложение"],
+    ["theme & interface", "tema e interfaz", "chủ đề và giao diện", "テーマと表示", "Design und Oberfläche", "主题与界面", "тема и интерфейс"],
+    ["interface", "interfaz", "hiển thị", "画面表示", "Oberfläche", "界面", "интерфейс"],
+    ["light themes", "temas claros", "chủ đề sáng", "ライトテーマ", "Helle Designs", "浅色主题", "светлые темы"],
+    ["dark themes", "temas oscuros", "chủ đề tối", "ダークテーマ", "Dunkle Designs", "深色主题", "тёмные темы"],
+    ["file info", "información del archivo", "thông tin tệp", "ファイル情報", "Dateiinfo", "文件信息", "сведения о файле"],
+    ["network & storage", "red y almacenamiento", "mạng và lưu trữ", "ネットワークとストレージ", "Netzwerk und Speicher", "网络与存储", "сеть и хранилище"],
+    ["accounts & system", "cuentas y sistema", "tài khoản và hệ thống", "アカウントとシステム", "Konten und System", "账号与系统", "аккаунты и система"],
     ["auto", "auto", "tự động", "自動", "Auto", "自动", "авто"],
     ["light", "claro", "sáng", "ライト", "Hell", "浅色", "светлая"],
     ["dark", "oscuro", "tối", "ダーク", "Dunkel", "深色", "тёмная"],
@@ -167,7 +210,15 @@ const TEXT: &[[&str; 7]] = &[
     ["put each playlist in its own folder", "poner cada lista en su propia carpeta", "mỗi danh sách phát một thư mục riêng", "再生リストごとにフォルダを分ける", "Jede Playlist in eigenen Ordner", "每个播放列表单独建文件夹", "каждый плейлист в свою папку"],
     ["notify me when a download finishes", "avisarme al terminar una descarga", "thông báo khi tải xong", "ダウンロード完了を通知する", "Benachrichtigen, wenn ein Download fertig ist", "下载完成时通知我", "уведомлять о завершении загрузки"],
     ["video codec", "códec de video", "codec video", "動画コーデック", "Videocodec", "视频编码", "видеокодек"],
-    ["h264 plays everywhere (youtube offers it up to 1080p). h265 makes smaller files. av1 gives the best quality per size. vp9 is close to av1. if a video isn't offered in your codec, the next one is used.", "h264 se reproduce en todas partes (youtube lo ofrece hasta 1080p). h265 ocupa menos. av1 da la mejor calidad por tamaño y vp9 se le acerca. si no está tu códec, se usa el siguiente.", "h264 phát được mọi nơi (youtube có đến 1080p). h265 cho tệp nhỏ hơn. av1 đẹp nhất so với dung lượng, vp9 gần bằng. nếu video không có codec đã chọn, sẽ dùng codec kế tiếp.", "h264 はどこでも再生できます（youtube では1080pまで）。h265 は小さく、av1 は容量あたり最も高画質、vp9 も近い性能です。選んだ形式がない場合は次のものを使います。", "h264 läuft überall (YouTube bietet es bis 1080p). h265 macht kleinere Dateien. av1 liefert die beste Qualität pro Größe, vp9 ist nah dran. Fehlt dein Codec, wird der nächste genommen.", "h264 兼容性最好（youtube 最高到 1080p）。h265 文件更小。av1 同等大小画质最好，vp9 接近。若没有所选编码，将使用下一个。", "h264 играет везде (на youtube до 1080p). h265 даёт файлы меньше. av1 лучший по качеству на мегабайт, vp9 близок. если нужного кодека нет, берётся следующий."],
+    [
+        "auto picks the best available codec. h264 offers broad compatibility. if your preferred codec is unavailable, lupo uses another.",
+        "el modo automático elige el mejor códec disponible. h264 ofrece amplia compatibilidad. si tu códec preferido no está disponible, lupo usa otro.",
+        "chế độ tự động chọn codec tốt nhất hiện có. h264 tương thích với nhiều thiết bị. nếu không có codec ưu tiên, lupo sẽ dùng codec khác.",
+        "「自動」は利用できる最適なコーデックを選びます。H.264 は幅広い機器に対応しています。指定したコーデックがない場合、Lupo は別のものを使います。",
+        "„Auto“ wählt den besten verfügbaren Codec. H.264 ist mit vielen Geräten kompatibel. Ist dein bevorzugter Codec nicht verfügbar, wählt Lupo einen anderen.",
+        "“自动”会选择最佳可用编码。H.264 兼容性广。如果首选编码不可用，Lupo 会改用其他编码。",
+        "режим «авто» выбирает лучший доступный кодек. H.264 поддерживается многими устройствами. если выбранный кодек недоступен, Lupo использует другой.",
+    ],
     ["subtitles", "subtítulos", "phụ đề", "字幕", "Untertitel", "字幕", "субтитры"],
     ["lossless", "sin pérdida", "lossless", "ロスレス", "Verlustfrei", "无损", "без потерь"],
     ["already downloading", "ya se está descargando", "đang tải rồi", "ダウンロード中です", "Wird bereits geladen", "已在下载", "уже загружается"],
@@ -272,7 +323,10 @@ const TEXT: &[[&str; 7]] = &[
     ["couldn't sign out", "no se pudo cerrar sesión", "không đăng xuất được", "ログアウトできませんでした", "Abmeldung fehlgeschlagen", "无法退出登录", "не удалось выйти"],
     // background
     ["background", "fondo", "hình nền", "背景", "Hintergrund", "背景", "фон"],
-    ["image, gif or video shown behind the app. pick how much of it shows through.", "imagen, GIF o vídeo de fondo. elige cuánto se ve.", "hình ảnh, GIF hoặc video làm nền cho ứng dụng. chọn mức độ hiển thị.", "画像、GIF、動画をアプリの背景に表示します。背景の見え方を調整できます。", "Bild, GIF oder Video im Hintergrund der App. Wähle, wie stark es durchscheint.", "在应用界面后显示图片、GIF 或视频。可调整背景的可见程度。", "изображение, GIF или видео на фоне приложения. выберите, насколько заметен фон."],
+    ["choose an image, animated gif or webp, or a looping video.", "elige una imagen, un GIF o WebP animado, o un vídeo en bucle.", "chọn ảnh tĩnh, ảnh GIF hoặc WebP động, hoặc video lặp.", "画像、アニメーション GIF／WebP、ループ動画を選べます。", "Wähle ein Bild, ein animiertes GIF oder WebP oder ein Video in Dauerschleife.", "选择静态图片、GIF 或 WebP 动图，或循环视频。", "выберите изображение, анимацию GIF или WebP либо зацикленное видео."],
+    ["animated", "animación", "ảnh động", "アニメーション", "Animiert", "动图", "анимация"],
+    ["looping video", "vídeo en bucle", "video lặp", "ループ動画", "Video in Dauerschleife", "循环视频", "зацикленное видео"],
+    ["dim level", "atenuación", "độ mờ nền", "背景の暗さ", "Dimmung", "背景遮罩强度", "затемнение"],
     ["choose", "elegir", "chọn", "選択", "Wählen", "选择", "выбрать"],
     ["choose background", "elegir fondo", "chọn hình nền", "背景を選択", "Hintergrund wählen", "选择背景", "выбрать фон"],
     ["remove background", "quitar fondo", "xóa hình nền", "背景を削除", "Hintergrund entfernen", "移除背景", "убрать фон"],

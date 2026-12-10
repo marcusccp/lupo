@@ -3,9 +3,8 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Mutex,
     thread,
     time::Duration,
@@ -17,11 +16,10 @@ use serde::Serialize;
 use url::Url;
 
 use super::{
-    CancelFlag, RequestAuth, Result, Transfer, checked_response, get_with_auth,
-    http_client_no_redirect, parallel, publish, resolve, resume_cache, send_with_auth, start_job,
-    web_url, with_extension,
+    CancelFlag, EngineRequest, MEDIA_MAX, RequestAuth, Result, Transfer, checked_response,
+    get_with_auth, http_client_no_redirect, parallel, publish, read_text, resolve, resume_cache,
+    run_capped, send_with_auth, start_job, web_url, with_extension,
 };
-use crate::download::Shared;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HlsVariant {
@@ -82,7 +80,7 @@ struct Playlist {
     external_audio: HashMap<String, String>,
 }
 
-#[allow(dead_code)] // the tests' way in to the parser
+#[cfg(test)]
 pub fn parse_m3u8(base_url: &str, body: &str) -> std::result::Result<ParsedPlaylist, String> {
     parse(base_url, body)
         .map(|playlist| playlist.public)
@@ -326,7 +324,7 @@ fn parse_iv(text: &str) -> Result<[u8; 16]> {
     Ok(iv)
 }
 
-#[allow(dead_code)] // checked by the tests against known ciphertext
+#[cfg(test)]
 pub fn decrypt_aes128_cbc(
     ciphertext: &[u8],
     key: &[u8; 16],
@@ -351,7 +349,7 @@ fn decrypt(
 fn fetch_playlist(client: &Client, url: &str, auth: &RequestAuth) -> Result<(Url, Playlist)> {
     let response = get_with_auth(client, &web_url(url)?, auth)?;
     let url = response.url().clone();
-    let playlist = parse(url.as_str(), &response.text()?)?;
+    let playlist = parse(url.as_str(), &read_text(response)?)?;
     Ok((url, playlist))
 }
 
@@ -413,25 +411,14 @@ fn select_media(
     Err("too many nested HLS playlists".into())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn download_with_auth(
-    url: String,
+pub fn download(
+    req: EngineRequest,
     height: Option<u32>,
     format: &'static str,
     audio_only: bool,
     audio_bitrate: &'static str,
-    title_hint: Option<String>,
-    dir: PathBuf,
-    temp: PathBuf,
-    speed_limit: Option<u64>,
-    fragments: usize,
-    ip_version: &'static str,
-    dedup: bool,
-    overwrite_mode: &'static str,
-    auth: RequestAuth,
-    shared: Shared,
-    cancel: CancelFlag,
 ) -> thread::JoinHandle<()> {
+    let EngineRequest { url, title_hint, dir, temp, speed_limit, fragments, ip_version, dedup, overwrite_mode, auth, shared, cancel } = req;
     start_job(shared, cancel, temp, move |shared, cancel, temp| {
         let target = Output::new(format, audio_only, audio_bitrate)?;
         let client = http_client_no_redirect(30, ip_version)?;
@@ -539,13 +526,27 @@ fn stage_media(
         progress.seconds = Some(progress.seconds.unwrap_or(0.).max(total_duration));
     }
     let details = playlist.details;
-    resume_cache(
-        cache,
-        &serde_json::to_vec(&(url.as_str(), &segments, &details))?,
-    )?;
+    resume_cache(cache, &resume_key(url, &segments, &details)?)?;
     download_playlist(
         client, cache, &segments, &details, fragments, transfer, auth,
     )
+}
+
+/// What makes saved pieces reusable: the playlist's and each piece's link without its query, plus
+/// sequence numbers, byte ranges and keys. CDNs sign every fetch with a new "?token=", so the full
+/// links would start each resume from zero.
+fn resume_key(url: &Url, segments: &[HlsSegment], details: &[SegmentDetails]) -> Result<Vec<u8>> {
+    let bare = |link: &str| link.split(['?', '#']).next().unwrap_or_default().to_owned();
+    let pieces: Vec<_> = segments
+        .iter()
+        .zip(details)
+        .map(|(segment, detail)| {
+            let key = segment.key.as_ref().map(|k| (&k.method, k.uri.as_deref().map(bare), k.iv));
+            let init = detail.init.as_ref().map(|init| (bare(&init.url), init.range));
+            (bare(&segment.url), segment.sequence, detail.range, key, init)
+        })
+        .collect();
+    Ok(serde_json::to_vec(&(bare(url.as_str()), pieces))?)
 }
 
 struct Piece<'a> {
@@ -792,7 +793,8 @@ fn download_piece(
     let partial = path.with_extension("part");
     let bytes = if let Some(key) = piece.key {
         let mut encrypted = Vec::new();
-        let bytes = transfer.copy(response, &mut encrypted, size)?;
+        // Held in memory to decrypt, so a piece with no stated length can't grow without end
+        let bytes = transfer.copy(response, &mut encrypted, Some(size.unwrap_or(MEDIA_MAX).min(MEDIA_MAX)))?;
         let key = keys
             .get(key.uri.as_deref().ok_or("HLS key has no URI")?)
             .ok_or("HLS key was not downloaded")?;
@@ -890,8 +892,8 @@ impl Output {
 }
 
 fn remux(playlist: &Path, output: &Path, target: &Output, cancel: &CancelFlag) -> Result<()> {
-    let log = playlist.with_extension("log");
-    let run = |args: &[&str]| -> Result<bool> {
+    let mut log = Vec::new();
+    let mut run = |args: &[&str]| -> Result<bool> {
         cancel.check()?;
         let mut cmd = crate::tools::ffmpeg();
         cmd.args([
@@ -910,27 +912,14 @@ fn remux(playlist: &Path, output: &Path, target: &Output, cancel: &CancelFlag) -
         if let Some(bitrate) = &target.bitrate {
             cmd.args(["-b:a", bitrate]);
         }
-        let mut child = cmd
-            .arg(output)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(File::create(&log)?)
-            .spawn()?;
-        loop {
-            if cancel.is_cancelled() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return cancel.check().map(|()| false);
+        // ponytail: a remux longer than a day is killed; raise if people record day-long streams
+        match run_capped(cmd.arg(output), Duration::from_secs(24 * 3600), 1 << 20, Some(cancel)) {
+            Ok(ran) => {
+                log = ran.stderr;
+                Ok(ran.status.success())
             }
-            match child.try_wait() {
-                Ok(Some(status)) => return Ok(status.success()),
-                Ok(None) => thread::sleep(Duration::from_millis(50)),
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(error.into());
-                }
-            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => cancel.check().map(|()| false),
+            Err(e) => Err(e.into()),
         }
     };
     if run(&target.args)? {
@@ -942,13 +931,14 @@ fn remux(playlist: &Path, output: &Path, target: &Output, cancel: &CancelFlag) -
         return Ok(());
     }
     // The converter's own words name it, so they go to the terminal and not to the screen
-    eprintln!("remux: {}", fs::read_to_string(log).unwrap_or_default());
+    eprintln!("remux: {}", String::from_utf8_lossy(&log));
     Err(crate::download::CONVERT_FAILED.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::Shared;
     use aes::cipher::BlockEncryptMut;
 
     #[test]
@@ -1007,26 +997,18 @@ mod tests {
             ParsedPlaylist::Master(_)
         ));
         let shared = Shared::default();
-        download_with_auth(
+        let req = EngineRequest {
             url,
-            None,
-            "mp4",
-            false,
-            "128",
-            None,
-            dir.0.join("dest"),
-            job.clone(),
-            None,
-            3,
-            "ipv4",
-            false,
-            "replace",
+            dir: dir.0.join("dest"),
+            temp: job.clone(),
+            fragments: 3,
+            ip_version: "ipv4",
+            overwrite_mode: "replace",
             auth,
-            shared.clone(),
-            CancelFlag::default(),
-        )
-        .join()
-        .unwrap();
+            shared: shared.clone(),
+            ..Default::default()
+        };
+        download(req, None, "mp4", false, "128").join().unwrap();
         assert!(matches!(
             shared.lock().unwrap().state,
             crate::download::State::Failed(_)
@@ -1149,33 +1131,23 @@ mod tests {
         for (format, audio_only) in [("mp4", false), ("wav", true)] {
             let shared = Shared::default();
             let work = test.0.join(format!("job-{format}"));
-            download_with_auth(
-                server.url("/master.m3u8"),
-                Some(32),
-                format,
-                audio_only,
-                "128",
-                Some("master".into()),
-                dest.clone(),
-                work.clone(),
-                None,
-                3,
-                "ipv4",
-                false,
-                "replace",
-                test_auth("127.0.0.1"),
-                shared.clone(),
-                CancelFlag::default(),
-            )
-            .join()
-            .unwrap();
+            let req = EngineRequest {
+                url: server.url("/master.m3u8"),
+                title_hint: Some("master".into()),
+                dir: dest.clone(),
+                temp: work.clone(),
+                fragments: 3,
+                ip_version: "ipv4",
+                overwrite_mode: "replace",
+                auth: test_auth("127.0.0.1"),
+                shared: shared.clone(),
+                ..Default::default()
+            };
+            download(req, Some(32), format, audio_only, "128").join().unwrap();
             let progress = shared.lock().unwrap();
             let State::Done(file) = &progress.state else {
                 if let State::Failed(error) = &progress.state {
-                    panic!(
-                        "{error}\n{}",
-                        fs::read_to_string(work.join("hls/local.log")).unwrap_or_default()
-                    );
+                    panic!("{error} (ffmpeg's words are printed above)");
                 }
                 panic!("playlist did not finish")
             };
@@ -1277,5 +1249,40 @@ mod tests {
             assert_eq!(decrypt_aes128_cbc(encrypted, &key, &iv).unwrap(), plaintext);
             assert!(decrypt_aes128_cbc(&encrypted[..encrypted.len() - 1], &key, &iv).is_err());
         });
+    }
+
+    /// B-24, I-35: rotating "?token=" on every link keeps the saved pieces; a changed playlist
+    /// starts over.
+    #[test]
+    fn resume_survives_rotating_link_tokens() {
+        crate::check::cases(1000, |r| {
+            let count = 1 + r.below(50);
+            let key = r.coin();
+            let playlist = |token: &str| {
+                let mut body = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:4\n");
+                if key {
+                    body.push_str(&format!("#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin{token}\"\n"));
+                }
+                for i in 0..count {
+                    body.push_str(&format!("#EXTINF:4,\nseg{i}.ts{token}\n"));
+                }
+                body
+            };
+            let digest = |token: &str| {
+                let url = format!("https://cdn.test/v/index.m3u8{token}");
+                let parsed = parse(&url, &playlist(token)).unwrap();
+                let ParsedPlaylist::Media { segments, .. } = parsed.public else { panic!("media") };
+                resume_key(&web_url(&url).unwrap(), &segments, &parsed.details).unwrap()
+            };
+            let (a, b) = (format!("?token={}", r.below(1 << 20)), format!("?token={}&exp={}", r.below(1 << 20), r.below(99)));
+            assert_eq!(digest(&a), digest(&b));
+            assert_eq!(digest(""), digest(&a));
+        });
+        let one = |body: &str| {
+            let parsed = parse("https://cdn.test/a.m3u8", body).unwrap();
+            let ParsedPlaylist::Media { segments, .. } = parsed.public else { panic!("media") };
+            resume_key(&web_url("https://cdn.test/a.m3u8").unwrap(), &segments, &parsed.details).unwrap()
+        };
+        assert_ne!(one("#EXTM3U\n#EXTINF:4,\na.ts\n"), one("#EXTM3U\n#EXTINF:4,\nb.ts\n"));
     }
 }

@@ -15,9 +15,10 @@ codesign --force --deep --sign - dist/Lupo.app
 
 tar -czf "lupo-macos-$name.tar.gz" -C dist Lupo.app
 ln -s /Applications dist/Applications
+# ULMO is LZMA (macOS 10.15+), about a fifth smaller than UDZO.
 # On CI runners hdiutil sometimes fails with "Resource busy" while the new files are scanned; try again
 for try in 1 2 3 4 5; do
-  hdiutil create -volname Lupo -srcfolder dist -ov -format UDZO "lupo-macos-$name.dmg" >/dev/null && break
+  hdiutil create -volname Lupo -srcfolder dist -ov -format ULMO "lupo-macos-$name.dmg" >/dev/null && break
   [ "$try" -lt 5 ] || exit 1
   sleep 10
 done

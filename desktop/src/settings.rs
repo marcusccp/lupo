@@ -2,12 +2,12 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, Theme,
     button::{Button, ButtonVariants as _},
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::{PopupMenu, PopupMenuItem},
     switch::Switch,
 };
 use gpui_kit::{
     App, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
-    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px, rgb,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 
 use crate::{
@@ -16,6 +16,7 @@ use crate::{
     engine::{CancelFlag, browser, connector, cookies},
     i18n::{self, LANGUAGES, t},
     themes::{self, THEMES},
+    add_choice_items, menu_button,
 };
 
 /// One row of Settings → advanced → connectors. Read from disk by `refresh_sites`, not on every paint.
@@ -105,7 +106,7 @@ impl Default for Settings {
     }
 }
 
-const SECTIONS: [&str; 4] = ["general", "downloads", "metadata", "advanced"];
+const SECTIONS: [&str; 5] = ["general", "appearance", "downloads", "metadata", "advanced"];
 
 const BG_DIMS: [&str; 4] = ["subtle", "medium", "strong", "clear"];
 const FILENAMES: [&str; 4] = ["title", "uploader - title", "date - title", "title [id]"];
@@ -116,7 +117,7 @@ const LIMITS: [&str; 5] = ["no limit", "1 MB/s", "5 MB/s", "10 MB/s", "50 MB/s"]
 const FRAGMENTS: [&str; 4] = ["1", "4", "8", "16"];
 const IPS: [&str; 3] = ["auto", "ipv4", "ipv6"];
 const DATES: [&str; 2] = ["download time", "upload date"];
-const CODECS: [&str; 4] = ["h264", "h265", "av1", "vp9"];
+const CODECS: [&str; 9] = ["auto", "h264", "h265", "av1", "vp9.2", "vp9", "vp8", "mpeg4", "theora"];
 const SPONSOR: [&str; 3] = ["keep", "mark as chapters", "remove"];
 const BITRATES: [&str; 5] = ["320", "256", "192", "128", "96"];
 const SIMULTANEOUS: [&str; 5] = ["1", "2", "4", "6", "8"];
@@ -247,8 +248,19 @@ fn parse(text: &str) -> Saved {
     text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect()
 }
 
+fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let (staging, mut file) = crate::engine::Scratch::create(dir)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&staging.0, path)
+}
+
 impl Lupo {
-    /// Writes the settings and the toolbar choices; called after every change.
+    /// Writes the settings and the toolbar choices atomically; called after every change.
     pub fn save(&self) {
         let save_to = one_line(&self.save_to);
         let background = self.background_image.as_deref().map(one_line).unwrap_or_default();
@@ -264,19 +276,17 @@ impl Lupo {
             self.toured,
         );
         if let Some(path) = settings_path() {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).ok();
-            }
-            std::fs::write(path, text).ok();
+            let _ = write_atomic(&path, text.as_bytes());
         }
     }
 }
 
 fn section_icon(ix: usize) -> Icon {
     Icon::new(match ix {
-        0 => Lucide::SunMoon,
-        1 => Lucide::Download,
-        2 => Lucide::Tag,
+        0 => Lucide::Settings,
+        1 => Lucide::SunMoon,
+        2 => Lucide::Download,
+        3 => Lucide::Tag,
         _ => Lucide::SlidersHorizontal,
     })
 }
@@ -317,54 +327,56 @@ fn theme_swatch(name: &str) -> Div {
 
 /// Theme selector with live palette swatches on the button and inside the scrollable menu.
 fn theme_select(epoch: u64, current: &'static str, view: WeakEntity<Lupo>, apply: Apply) -> impl IntoElement {
-    let closed = view.clone();
-    Button::new(SharedString::from(format!("theme:{current}:{epoch}")))
-        .outline()
-        .dropdown_caret(true)
-        .min_w(px(180.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(theme_swatch(current))
-                .child(t(current).to_string()),
-        )
-        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-            for &choice in &THEMES {
-                let view = view.clone();
-                let label = t(choice).to_string();
-                menu = menu.item(
-                    PopupMenuItem::element(move |_, _| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(theme_swatch(choice))
-                            .child(label.clone())
-                    })
-                    .checked(choice == current)
-                    .on_click(move |_, window, cx| {
-                        view.update(cx, |this, cx| {
-                            apply(this, choice, window, cx);
-                            this.save();
-                            cx.notify();
+    let menu_view = view.clone();
+    menu_button(
+        "theme",
+        current,
+        epoch,
+        view,
+        |b| {
+            b.outline().min_w(px(180.)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(theme_swatch(current))
+                    .child(t(current).to_string()),
+            )
+        },
+        move |mut menu: PopupMenu, _, _| {
+            for (choices, heading) in [
+                (&THEMES[..themes::LIGHT_START], t("system")),
+                (&THEMES[themes::LIGHT_START..themes::DARK_START], t("light themes")),
+                (&THEMES[themes::DARK_START..], t("dark themes")),
+            ] {
+                menu = menu.separator().label(heading);
+                for &choice in choices {
+                    let view = menu_view.clone();
+                    let label = t(choice).to_string();
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(theme_swatch(choice))
+                                .child(label.clone())
                         })
-                        .ok();
-                    }),
-                );
+                        .checked(choice == current)
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                apply(this, choice, window, cx);
+                                this.save();
+                                cx.notify();
+                            })
+                            .ok();
+                        }),
+                    );
+                }
             }
-            menu.scrollable(true).max_h(px(300.))
-        })
-        .on_open_change(move |open, _, cx| {
-            if !*open {
-                closed.update(cx, |this, cx| {
-                    this.bump_menu("theme");
-                    cx.notify();
-                })
-                .ok();
-            }
-        })
+            menu.scrollable(true).max_h(px(340.))
+        },
+    )
 }
 
 /// A bordered dropdown showing the current value.
@@ -376,37 +388,19 @@ fn select(
     view: WeakEntity<Lupo>,
     apply: Apply,
 ) -> impl IntoElement {
-    let closed = view.clone();
-    // A new id per value and per close: the toolkit caches the menu under the button's id
-    Button::new(SharedString::from(format!("{id}:{current}:{epoch}")))
-        .outline()
-        .dropdown_caret(true)
-        .label(t(current))
-        .min_w(px(160.))
-        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-            for &choice in choices {
-                let view = view.clone();
-                menu = menu.item(PopupMenuItem::new(t(choice)).checked(choice == current).on_click(move |_, window, cx| {
-                    view.update(cx, |this, cx| {
-                        apply(this, choice, window, cx);
-                        this.save();
-                        cx.notify();
-                    })
-                    .ok();
-                }));
-            }
-            // Long lists (themes, languages) scroll instead of running off the window
+    let menu_view = view.clone();
+    menu_button(
+        id,
+        current,
+        epoch,
+        view,
+        |b| b.outline().label(t(current)).min_w(px(160.)),
+        move |menu: PopupMenu, _, _| {
+            let menu = add_choice_items(menu, choices, current, menu_view.clone(), apply);
+            // Long lists scroll instead of running off the window
             menu.when(choices.len() > 10, |menu| menu.scrollable(true).max_h(px(300.)))
-        })
-        .on_open_change(move |open, _, cx| {
-            if !*open {
-                closed.update(cx, |this, cx| {
-                    this.bump_menu(id);
-                    cx.notify();
-                })
-                .ok();
-            }
-        })
+        },
+    )
 }
 
 /// Bold label, the control under it, then a muted hint.
@@ -416,11 +410,25 @@ fn field(title: &str, hint: &str, control: impl IntoElement, cx: &App) -> Div {
         .flex_col()
         .items_start()
         .gap_2()
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(title.to_string()))
+        .child(div().font_weight(FontWeight::MEDIUM).child(title.to_string()))
         .child(control)
-        .when(!hint.is_empty(), |b| {
-            b.child(div().text_xs().line_height(px(18.)).text_color(cx.theme().muted_foreground).child(hint.to_string()))
-        })
+        .when(!hint.is_empty(), |b| b.child(field_hint(hint, cx)))
+}
+
+fn field_hint(text: &str, cx: &App) -> Div {
+    div().text_xs().line_height(px(18.)).text_color(cx.theme().muted_foreground).child(text.to_string())
+}
+
+fn group_heading(label: &str, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .pb_2p5()
+        .border_b_1()
+        .border_color(theme.border)
+        .text_base()
+        .font_weight(FontWeight::BOLD)
+        .text_color(theme.foreground)
+        .child(label.to_string())
 }
 
 /// Switch first, then its label, like the reference design.
@@ -441,6 +449,10 @@ fn column() -> Div {
     div().flex_1().min_w_0().flex().flex_col().gap_6()
 }
 
+fn toggle_list(rows: impl IntoIterator<Item = Div>) -> Div {
+    div().flex().flex_col().gap_4().children(rows)
+}
+
 impl Lupo {
     /// Everything redraws in the new language; the search box keeps its own placeholder text.
     fn apply_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -450,6 +462,7 @@ impl Lupo {
 
     /// Rereads the connectors folder and who is signed in.
     pub(crate) fn refresh_sites(&mut self) {
+        connector::invalidate_cache();
         let browser = browser::find_chromium().is_some();
         let mut sites: Vec<Site> = download::loaded_connectors()
             .into_iter()
@@ -540,6 +553,18 @@ impl Lupo {
         let theme = cx.theme();
         let name = self.background_image.as_ref().and_then(|p| p.file_name()).map_or_else(|| t("none").to_string(), |n| n.to_string_lossy().into_owned());
         let set = self.background_image.is_some();
+        let wp = self.wallpaper.read(cx);
+        let media_type = self.background_image.as_ref().and_then(|path| {
+            if crate::background::is_video(path) {
+                Some(t("looping video"))
+            } else if wp.is_animated_frame() {
+                Some(t("animated"))
+            } else if !wp.has_playback() || wp.has_update() {
+                Some(t("image"))
+            } else {
+                None
+            }
+        });
         let row = div()
             .flex()
             .gap_2()
@@ -567,10 +592,35 @@ impl Lupo {
             });
         let view = cx.entity().downgrade();
         let epoch = self.menu_epoch("background-dim");
-        let control = div().w_full().flex().flex_col().items_start().gap_2().child(row.w_full()).when(set, |col| {
-            col.child(select(epoch, "background-dim", &BG_DIMS, self.settings.background_dim, view, |this, v, _, _| this.settings.background_dim = v))
-        });
-        field(t("background"), t("image, gif or video shown behind the app. pick how much of it shows through."), control, cx)
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_3()
+            .children(media_type.map(|label| {
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(theme.radius)
+                    .bg(theme.secondary)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(label)
+            }))
+            .child(row.w_full())
+            .child(field_hint(t("choose an image, animated gif or webp, or a looping video."), cx))
+            .when(set, |col| {
+                col.child(field(
+                    t("dim level"),
+                    "",
+                    select(epoch, "background-dim", &BG_DIMS, self.settings.background_dim, view, |this, v, _, cx| {
+                        this.settings.background_dim = v;
+                        this.wallpaper.update(cx, |wp, cx| wp.set_dim(v, cx));
+                    }),
+                    cx,
+                ))
+            })
     }
 
     fn connectors_field(&self, cx: &mut Context<Self>) -> Div {
@@ -693,35 +743,22 @@ impl Lupo {
     fn section_columns(&self, cx: &mut Context<Self>) -> (Div, Div) {
         let view = cx.entity().downgrade();
         // Built first: they need the context to themselves
-        let background = (self.section == 0).then(|| self.background_field(cx));
-        let connectors = (self.section == 3).then(|| self.connectors_field(cx));
+        let background = (self.section == 1).then(|| self.background_field(cx));
+        let connectors = (self.section == 4).then(|| self.connectors_field(cx));
         let s = &self.settings;
-        let pick_field = |id: &'static str, choices: &'static [&'static str], current: &'static str, apply: Apply| {
-            select(self.menu_epoch(id), id, choices, current, view.clone(), apply)
+        let choice_row = |title: &str, hint: &str, id: &'static str, choices: &'static [&'static str], current: &'static str, apply: Apply| {
+            field(title, hint, select(self.menu_epoch(id), id, choices, current, view.clone(), apply), cx)
+        };
+        let switch = |id: &'static str, label: &str, on: bool, apply: fn(&mut Lupo, bool)| {
+            toggle(id, label, on, view.clone(), apply)
+        };
+        let switch_row = |title: &str, hint: &str, id: &'static str, label: &str, on: bool, apply: fn(&mut Lupo, bool)| {
+            field(title, hint, switch(id, label, on, apply), cx)
         };
         match self.section {
             0 => (
                 column()
-                    .child(field(
-                        t("language"),
-                        t("the app's language. video titles stay as the site wrote them."),
-                        pick_field("language", &LANGUAGES, s.language, |this, v, window, cx| {
-                            this.settings.language = v;
-                            this.apply_language(window, cx);
-                        }),
-                        cx,
-                    ))
-                    .child(field(
-                        t("theme"),
-                        t("auto follows your computer's light or dark mode."),
-                        theme_select(self.menu_epoch("theme"), s.theme, view.clone(), |this, v, window, cx| {
-                            this.settings.theme = v;
-                            apply_theme(v, window, cx);
-                        }),
-                        cx,
-                    ))
-                    .children(background)
-                    // Left: the app and where files go. Right: how they are named and what happens after
+                    .child(group_heading(t("saving"), cx))
                     .child(field(
                         t("download folder"),
                         "",
@@ -755,10 +792,27 @@ impl Lupo {
                                             .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
                                     ),
                             )
-                            .child(toggle("playlist-folder", t("put each playlist in its own folder"), s.playlist_folder, view.clone(), |this, on| this.settings.playlist_folder = on)),
+                            .child(switch("playlist-folder", t("put each playlist in its own folder"), s.playlist_folder, |this, on| this.settings.playlist_folder = on)),
                         cx,
+                    ))
+                    .child(choice_row(
+                        t("when file exists"),
+                        t("what happens when the folder already has a file with the same name."),
+                        "overwrite",
+                        &OVERWRITES,
+                        s.overwrite_mode,
+                        |this, v, _, _| this.settings.overwrite_mode = v,
+                    ))
+                    .child(choice_row(
+                        t("when a download finishes"),
+                        t("show in folder opens the file's folder with the file selected."),
+                        "after",
+                        &AFTER,
+                        s.after_download,
+                        |this, v, _, _| this.settings.after_download = v,
                     )),
                 column()
+                    .child(group_heading(t("naming & app"), cx))
                     .child(field(
                         t("file name"),
                         "",
@@ -768,163 +822,199 @@ impl Lupo {
                             .flex_col()
                             .items_start()
                             .gap_2()
-                            .child(pick_field("filename", &FILENAMES, s.filename, |this, v, _, _| this.settings.filename = v))
+                            .child(select(self.menu_epoch("filename"), "filename", &FILENAMES, s.filename, view.clone(), |this, v, _, _| this.settings.filename = v))
                             .child(self.filename_preview(cx)),
                         cx,
                     ))
-                    .child(field(
-                        t("when file exists"),
-                        t("what happens when the folder already has a file with the same name."),
-                        pick_field("overwrite", &OVERWRITES, s.overwrite_mode, |this, v, _, _| this.settings.overwrite_mode = v),
-                        cx,
+                    .child(choice_row(
+                        t("language"),
+                        t("the app's language. video titles stay as the site wrote them."),
+                        "language",
+                        &LANGUAGES,
+                        s.language,
+                        |this, v, window, cx| {
+                            this.settings.language = v;
+                            this.apply_language(window, cx);
+                        },
                     ))
-                    .child(field(
-                        t("when a download finishes"),
-                        t("show in folder opens the file's folder with the file selected."),
-                        pick_field("after", &AFTER, s.after_download, |this, v, _, _| this.settings.after_download = v),
-                        cx,
-                    ))
-                    .child(toggle("notify", t("notify me when a download finishes"), s.notify, view.clone(), |this, on| this.settings.notify = on))
-                    .child(toggle("speed-graph", t("show the speed graph while downloading"), s.show_speed_graph, view, |this, on| this.settings.show_speed_graph = on)),
+                    .child(switch("notify", t("notify me when a download finishes"), s.notify, |this, on| this.settings.notify = on)),
             ),
             1 => (
                 column()
+                    .child(group_heading(t("theme & interface"), cx))
                     .child(field(
-                        t("video codec"),
-                        t("h264 plays everywhere (youtube offers it up to 1080p). h265 makes smaller files. av1 gives the best quality per size. vp9 is close to av1. if a video isn't offered in your codec, the next one is used."),
-                        pick_field("codec", &CODECS, s.codec, |this, v, _, _| this.settings.codec = v),
+                        t("theme"),
+                        t("auto follows your computer's light or dark mode."),
+                        theme_select(self.menu_epoch("theme"), s.theme, view.clone(), |this, v, window, cx| {
+                            this.settings.theme = v;
+                            apply_theme(v, window, cx);
+                        }),
                         cx,
                     ))
-                    .child(field(
-                        t("sound"),
-                        t("videos are saved without their sound track. audio downloads aren't affected."),
-                        toggle("mute", t("mute videos"), s.mute_video, view.clone(), |this, on| this.settings.mute_video = on),
-                        cx,
-                    ))
-                    .child(field(
-                        t("subtitles"),
-                        t("embeds the uploader's subtitles in this language, if the video has them."),
-                        pick_field("subtitles", &SUBTITLES, s.subtitles, |this, v, _, _| this.settings.subtitles = v),
-                        cx,
-                    ))
-                    .child(field(
-                        t("max gallery items"),
-                        t("the most pictures lupo reads from one gallery link."),
-                        pick_field("gallery-limit", &GALLERY_LIMITS, s.gallery_limit, |this, v, _, _| this.settings.gallery_limit = v),
-                        cx,
-                    ))
-                    .child(field(
-                        t("image format"),
-                        t("used when saving pictures or galleries. original keeps the format the site sent."),
-                        pick_field("image-format", &crate::IMAGE_FORMATS, self.image_format, |this, v, _, _| this.image_format = v),
-                        cx,
-                    )),
+                    .child(switch_row(t("interface"), "", "speed-graph", t("show the speed graph while downloading"), s.show_speed_graph, |this, on| this.settings.show_speed_graph = on)),
                 column()
-                    .child(field(
-                        t("audio bitrate"),
-                        t("used when converting to mp3, m4a or opus. a higher bitrate can't add detail the source doesn't have."),
-                        pick_field("bitrate", &BITRATES, s.audio_bitrate, |this, v, _, _| this.settings.audio_bitrate = v),
-                        cx,
-                    ))
-                    .child(field(
-                        t("loudness"),
-                        t("brings every track to the loudness streaming apps use (-14 LUFS)."),
-                        toggle("loudnorm", t("even out loudness"), s.loudnorm, view.clone(), |this, on| this.settings.loudnorm = on),
-                        cx,
-                    ))
-                    .child(field(
-                        t("sponsor segments"),
-                        t("youtube only. paid promotions, self-promotion and subscribe reminders, from the community sponsorblock list."),
-                        pick_field("sponsorblock", &SPONSOR, s.sponsorblock, |this, v, _, _| this.settings.sponsorblock = v),
-                        cx,
-                    )),
+                    .child(group_heading(t("background"), cx))
+                    .children(background),
             ),
             2 => (
-                column().child(field(
-                    t("embed in the file"),
-                    t("cover art is skipped for webm and wav files, and chapters for wav files, because those formats can't hold them."),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .child(toggle("metadata", t("title, uploader and date"), s.embed_metadata, view.clone(), |this, on| this.settings.embed_metadata = on))
-                        .child(toggle("thumbnail", t("thumbnail as cover art"), s.embed_thumbnail, view.clone(), |this, on| this.settings.embed_thumbnail = on))
-                        .child(toggle("chapters", t("chapters"), s.embed_chapters, view.clone(), |this, on| this.settings.embed_chapters = on)),
-                    cx,
-                )),
                 column()
-                    .child(field(
+                    .child(group_heading(t("video"), cx))
+                    .child(choice_row(
+                        t("video codec"),
+                        t("auto picks the best available codec. h264 offers broad compatibility. if your preferred codec is unavailable, lupo uses another."),
+                        "codec",
+                        &CODECS,
+                        s.codec,
+                        |this, v, _, _| this.settings.codec = v,
+                    ))
+                    .child(switch_row(
+                        t("sound"),
+                        t("videos are saved without their sound track. audio downloads aren't affected."),
+                        "mute",
+                        t("mute videos"),
+                        s.mute_video,
+                        |this, on| this.settings.mute_video = on,
+                    ))
+                    .child(choice_row(
+                        t("subtitles"),
+                        t("embeds the uploader's subtitles in this language, if the video has them."),
+                        "subtitles",
+                        &SUBTITLES,
+                        s.subtitles,
+                        |this, v, _, _| this.settings.subtitles = v,
+                    ))
+                    .child(choice_row(
+                        t("sponsor segments"),
+                        t("youtube only. paid promotions, self-promotion and subscribe reminders, from the community sponsorblock list."),
+                        "sponsorblock",
+                        &SPONSOR,
+                        s.sponsorblock,
+                        |this, v, _, _| this.settings.sponsorblock = v,
+                    )),
+                column()
+                    .child(group_heading(t("audio"), cx))
+                    .child(choice_row(
+                        t("audio bitrate"),
+                        t("used when converting to mp3, m4a or opus. a higher bitrate can't add detail the source doesn't have."),
+                        "bitrate",
+                        &BITRATES,
+                        s.audio_bitrate,
+                        |this, v, _, _| this.settings.audio_bitrate = v,
+                    ))
+                    .child(switch_row(
+                        t("loudness"),
+                        t("brings every track to the loudness streaming apps use (-14 LUFS)."),
+                        "loudnorm",
+                        t("even out loudness"),
+                        s.loudnorm,
+                        |this, on| this.settings.loudnorm = on,
+                    ))
+                    .child(group_heading(t("images"), cx).pt_2())
+                    .child(choice_row(
+                        t("image format"),
+                        t("used when saving pictures or galleries. original keeps the format the site sent."),
+                        "image-format",
+                        &crate::IMAGE_FORMATS,
+                        self.image_format,
+                        |this, v, _, _| this.image_format = v,
+                    ))
+                    .child(choice_row(
+                        t("max gallery items"),
+                        t("the most pictures lupo reads from one gallery link."),
+                        "gallery-limit",
+                        &GALLERY_LIMITS,
+                        s.gallery_limit,
+                        |this, v, _, _| this.settings.gallery_limit = v,
+                    )),
+            ),
+            3 => (
+                column()
+                    .child(group_heading(t("embed in the file"), cx))
+                    .child(toggle_list([
+                        switch("metadata", t("title, uploader and date"), s.embed_metadata, |this, on| this.settings.embed_metadata = on),
+                        switch("thumbnail", t("thumbnail as cover art"), s.embed_thumbnail, |this, on| this.settings.embed_thumbnail = on),
+                        switch("chapters", t("chapters"), s.embed_chapters, |this, on| this.settings.embed_chapters = on),
+                    ]))
+                    .child(field_hint(t("cover art is skipped for webm and wav files, and chapters for wav files, because those formats can't hold them."), cx)),
+                column()
+                    .child(group_heading(t("file info"), cx))
+                    .child(choice_row(
                         t("file date"),
                         t("the date your file browser shows for the file."),
-                        pick_field("file-date", &DATES, s.file_date, |this, v, _, _| this.settings.file_date = v),
-                        cx,
+                        "file-date",
+                        &DATES,
+                        s.file_date,
+                        |this, v, _, _| this.settings.file_date = v,
                     ))
-                    .child(field(
-                        t("also save"),
-                        "",
-                        toggle("write-thumbnail", t("the thumbnail as a .jpg next to the file"), s.write_thumbnail, view, |this, on| this.settings.write_thumbnail = on),
-                        cx,
-                    )),
+                    .child(switch_row(t("also save"), "", "write-thumbnail", t("the thumbnail as a .jpg next to the file"), s.write_thumbnail, |this, on| this.settings.write_thumbnail = on)),
             ),
             _ => (
                 column()
-                    .child(field(
+                    .child(group_heading(t("network & storage"), cx))
+                    .child(choice_row(
                         t("downloads at once"),
                         t("more at once can be faster, but youtube may block your connection for a while if you go too high."),
-                        pick_field("simultaneous", &SIMULTANEOUS, s.simultaneous, |this, v, _, _| this.settings.simultaneous = v),
-                        cx,
+                        "simultaneous",
+                        &SIMULTANEOUS,
+                        s.simultaneous,
+                        |this, v, _, _| this.settings.simultaneous = v,
                     ))
-                    .child(field(
-                        t("sign-in cookies"),
-                        t("uses your browser's logged-in cookies, so private, age-restricted and members-only videos work. they never leave this computer."),
-                        pick_field("cookies", &BROWSERS, s.cookies_from, |this, v, _, _| this.settings.cookies_from = v),
-                        cx,
+                    .child(choice_row(
+                        t("parts at once"),
+                        t("for sites that send video in small parts. more parts can make those downloads faster."),
+                        "fragments",
+                        &FRAGMENTS,
+                        s.fragments,
+                        |this, v, _, _| this.settings.fragments = v,
                     ))
-                    .child(field(
+                    .child(choice_row(
                         t("speed limit"),
                         t("per download. leaves room for everything else on your connection."),
-                        pick_field("speed", &LIMITS, s.speed_limit, |this, v, _, _| this.settings.speed_limit = v),
-                        cx,
+                        "speed",
+                        &LIMITS,
+                        s.speed_limit,
+                        |this, v, _, _| this.settings.speed_limit = v,
+                    ))
+                    .child(choice_row(
+                        t("connection"),
+                        t("if youtube blocks your downloads, try forcing ipv4 or ipv6."),
+                        "ip",
+                        &IPS,
+                        s.ip_version,
+                        |this, v, _, _| this.settings.ip_version = v,
                     ))
                     .child(field(
                         t("duplicates"),
                         t("skipping remembers each link you download. saving space keeps one copy on disk of identical files, so editing one changes them all."),
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(toggle("skip-duplicates", t("skip links already downloaded"), s.skip_duplicates, view.clone(), |this, on| this.settings.skip_duplicates = on))
-                            .child(toggle("dedup", t("save space on identical files"), s.deduplicate_files, view.clone(), |this, on| this.settings.deduplicate_files = on)),
+                        toggle_list([
+                            switch("skip-duplicates", t("skip links already downloaded"), s.skip_duplicates, |this, on| this.settings.skip_duplicates = on),
+                            switch("dedup", t("save space on identical files"), s.deduplicate_files, |this, on| this.settings.deduplicate_files = on),
+                        ]),
                         cx,
                     )),
                 column()
-                    .child(field(
-                        t("parts at once"),
-                        t("for sites that send video in small parts. more parts can make those downloads faster."),
-                        pick_field("fragments", &FRAGMENTS, s.fragments, |this, v, _, _| this.settings.fragments = v),
-                        cx,
+                    .child(group_heading(t("accounts & system"), cx))
+                    .child(choice_row(
+                        t("sign-in cookies"),
+                        t("uses your browser's logged-in cookies, so private, age-restricted and members-only videos work. they never leave this computer."),
+                        "cookies",
+                        &BROWSERS,
+                        s.cookies_from,
+                        |this, v, _, _| this.settings.cookies_from = v,
                     ))
-                    .child(field(
-                        t("connection"),
-                        t("if youtube blocks your downloads, try forcing ipv4 or ipv6."),
-                        pick_field("ip", &IPS, s.ip_version, |this, v, _, _| this.settings.ip_version = v),
-                        cx,
-                    ))
+                    .children(connectors)
                     .child(field(
                         t("system"),
                         t("sites change often, so old dependencies stop working. turn this off only if an update broke something."),
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
+                        toggle_list(
                             // Only macOS has caffeinate; hide the switch where it would do nothing
-                            .when(cfg!(target_os = "macos"), |col| {
-                                col.child(toggle("awake", t("keep the computer awake while downloading"), s.keep_awake, view.clone(), |this, on| this.settings.keep_awake = on))
-                            })
-                            .child(toggle("update", t("update lupo and its dependencies on start"), s.update_ytdlp, view, |this, on| this.settings.update_ytdlp = on)),
+                            cfg!(target_os = "macos")
+                                .then(|| switch("awake", t("keep the computer awake while downloading"), s.keep_awake, |this, on| this.settings.keep_awake = on))
+                                .into_iter()
+                                .chain([switch("update", t("update lupo and its dependencies on start"), s.update_ytdlp, |this, on| this.settings.update_ytdlp = on)]),
+                        ),
                         cx,
-                    ))
-                    .children(connectors),
+                    )),
             ),
         }
     }
@@ -933,6 +1023,7 @@ impl Lupo {
         let theme = cx.theme();
         let tabs = div()
             .flex()
+            .flex_wrap()
             .gap_1()
             .pb_2()
             .border_b_1()
@@ -1128,5 +1219,20 @@ mod tests {
     fn defaults() {
         assert_eq!(Settings::from_saved(&Saved::new()), Settings::default());
         assert_eq!(Settings::from_saved(&parse(&Settings::default().text())), Settings::default());
+    }
+
+    /// I-27: settings writes go through a sibling staging file and rename atomically.
+    #[test]
+    fn write_atomic_replaces_without_leaving_staging_files() {
+        let dir = std::env::temp_dir().join(format!("lupo-settings-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.txt");
+        write_atomic(&path, b"theme=nord\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theme=nord\n");
+        write_atomic(&path, b"theme=dracula\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theme=dracula\n");
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(entries, ["settings.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

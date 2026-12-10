@@ -1,6 +1,6 @@
 //! Image extraction and conversion. Site parsers take response bodies for offline testing.
 
-use std::{fs, io::Cursor, path::PathBuf, sync::LazyLock, thread};
+use std::{fs, io::Cursor, sync::LazyLock, thread};
 
 use ::image::ImageFormat;
 use regex::Regex;
@@ -9,10 +9,10 @@ use serde_json::Value;
 use url::Url;
 
 use super::{
-    CancelFlag, RequestAuth, Result, Transfer, cookies, get_with_auth, http_client_no_redirect,
-    publish, resolve, start_job, web_url, with_extension, with_suffix,
+    EngineRequest, MEDIA_MAX, RequestAuth, Result, Transfer, connector::host_allowed_str, cookies,
+    get_with_auth, http_client_no_redirect, publish, read_text, resolve, start_job, web_url,
+    with_extension, with_suffix,
 };
-use crate::download::Shared;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageItem {
@@ -53,13 +53,7 @@ pub fn is_natively_covered(url: &str) -> bool {
 }
 
 fn site(url: &Url, domain: &str) -> bool {
-    url.host_str().is_some_and(|host| {
-        let host = host.trim_end_matches('.');
-        host == domain
-            || host
-                .strip_suffix(domain)
-                .is_some_and(|prefix| prefix.ends_with('.'))
-    })
+    url.host_str().is_some_and(|host| host_allowed_str(host, &[domain]))
 }
 
 fn pinterest(url: &Url) -> bool {
@@ -199,16 +193,15 @@ fn extract_using(client: &Client, url: &str, auth: &RequestAuth) -> Result<Image
         }
         url.set_fragment(None);
         url.set_query(Some("raw_json=1"));
-        let body = get_with_auth(client, &url, auth)?.text()?;
+        let body = read_text(get_with_auth(client, &url, auth)?)?;
         return Ok(parse_reddit_json(&body)?);
     }
     if let Some(id) = twitter_status(&url) {
-        let body = get_with_auth(
+        let body = read_text(get_with_auth(
             client,
             &web_url(&format!("https://api.fxtwitter.com/status/{id}"))?,
             auth,
-        )?
-        .text()?;
+        )?)?;
         return Ok(parse_fxtwitter_json(&body)?);
     }
     if let Some((actor, id)) = bluesky_post(&url) {
@@ -217,7 +210,7 @@ fn extract_using(client: &Client, url: &str, auth: &RequestAuth) -> Result<Image
         let uri = format!("at://{actor}/app.bsky.feed.post/{id}");
         let mut api = web_url("https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread")?;
         api.query_pairs_mut().append_pair("uri", &uri);
-        let body = get_with_auth(client, &api, auth)?.text()?;
+        let body = read_text(get_with_auth(client, &api, auth)?)?;
         return Ok(parse_bluesky_json(&body)?);
     }
     let pin = pinterest(&url);
@@ -241,7 +234,7 @@ fn extract_using(client: &Client, url: &str, auth: &RequestAuth) -> Result<Image
         };
         return Ok(collection);
     }
-    let body = response.text()?;
+    let body = read_text(response)?;
     if pin || pinterest(&final_url) {
         Ok(parse_pinterest_html(final_url.as_str(), &body)?)
     } else {
@@ -346,7 +339,7 @@ fn extract_instagram(
         let parsers = [parse_instagram_api_json, parse_instagram_graphql_json];
         for (endpoint, parse) in [api, graphql].into_iter().zip(parsers) {
             match get_with_auth(client, &endpoint, &api_auth)
-                .and_then(|response| Ok(parse(&response.text()?)?))
+                .and_then(|response| Ok(parse(&read_text(response)?)?))
             {
                 Ok(result) => return Ok(result),
                 Err(err) if err.to_string() == "video post" => return Err(err),
@@ -363,7 +356,7 @@ fn extract_instagram(
         let final_url = response.url().clone();
         Ok(parse_instagram_embed_html(
             final_url.as_str(),
-            &response.text()?,
+            &read_text(response)?,
         )?)
     }) {
         Ok(result) => return Ok(result),
@@ -378,7 +371,7 @@ fn extract_instagram(
         if final_url.path().starts_with("/accounts/login") {
             return Err("Instagram login required".into());
         }
-        let page = response.text()?;
+        let page = read_text(response)?;
         if meta(&page).iter().any(|(name, _)| {
             matches!(
                 name.as_str(),
@@ -899,51 +892,13 @@ pub fn convert_image_bytes(
     Ok((output.into_inner(), ext))
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+/// `collection` is what a lookup already found on the page; without it the page is read again.
 pub fn download(
-    url: String,
-    target_format: &'static str,
-    title_hint: Option<String>,
-    dir: PathBuf,
-    temp: PathBuf,
-    ip_version: &'static str,
-    dedup: bool,
-    overwrite_mode: &'static str,
-    shared: Shared,
-    cancel: CancelFlag,
-) -> thread::JoinHandle<()> {
-    download_with_auth(
-        url,
-        None,
-        target_format,
-        title_hint,
-        dir,
-        temp,
-        ip_version,
-        dedup,
-        overwrite_mode,
-        RequestAuth::default(),
-        shared,
-        cancel,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn download_with_auth(
-    url: String,
+    req: EngineRequest,
     collection: Option<ImageCollection>,
     target_format: &'static str,
-    title_hint: Option<String>,
-    dir: PathBuf,
-    temp: PathBuf,
-    ip_version: &'static str,
-    dedup: bool,
-    overwrite_mode: &'static str,
-    auth: RequestAuth,
-    shared: Shared,
-    cancel: CancelFlag,
 ) -> thread::JoinHandle<()> {
+    let EngineRequest { url, title_hint, dir, temp, ip_version, dedup, overwrite_mode, auth, shared, cancel, .. } = req;
     start_job(shared, cancel, temp, move |shared, cancel, temp| {
         let client = http_client_no_redirect(30, ip_version)?;
         let origin_was_https = web_url(&url)?.scheme() == "https";
@@ -974,7 +929,7 @@ pub fn download_with_auth(
             };
             let response = get_with_auth(&client, &item_url, item_auth)?;
             let mut bytes = Vec::new();
-            transfer.copy(response, &mut bytes, None)?;
+            transfer.copy(response, &mut bytes, Some(MEDIA_MAX))?;
             let (bytes, ext) = convert_image_bytes(&bytes, target_format)?;
             let name = if count > 1 {
                 with_suffix(&title, &format!(" - {:03}.{ext}", index + 1))
@@ -999,6 +954,7 @@ pub fn download_with_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::Shared;
 
     #[test]
     fn recognizes_only_specialized_image_routes() {
@@ -1200,22 +1156,17 @@ mod tests {
         assert_eq!(collection.items[0].url, server.url("/photo.png"));
         let dest = dir.0.join("dest");
         let shared = Shared::default();
-        download_with_auth(
+        let req = EngineRequest {
             url,
-            Some(collection),
-            "original",
-            None,
-            dest.clone(),
-            dir.0.join("job"),
-            "ipv4",
-            false,
-            "replace",
+            dir: dest.clone(),
+            temp: dir.0.join("job"),
+            ip_version: "ipv4",
+            overwrite_mode: "replace",
             auth,
-            shared.clone(),
-            CancelFlag::default(),
-        )
-        .join()
-        .unwrap();
+            shared: shared.clone(),
+            ..Default::default()
+        };
+        download(req, Some(collection), "original").join().unwrap();
         assert!(matches!(
             shared.lock().unwrap().state,
             crate::download::State::Done(_)
@@ -1329,20 +1280,17 @@ mod tests {
         let dest = dir.0.join("downloads");
         let temp = dir.0.join("job");
         let shared = Shared::default();
-        download(
-            server.url("/page"),
-            "webp",
-            Some("a photo".into()),
-            dest.clone(),
-            temp.clone(),
-            "ipv4",
-            false,
-            "replace",
-            shared.clone(),
-            CancelFlag::default(),
-        )
-        .join()
-        .unwrap();
+        let req = EngineRequest {
+            url: server.url("/page"),
+            title_hint: Some("a photo".into()),
+            dir: dest.clone(),
+            temp: temp.clone(),
+            ip_version: "ipv4",
+            overwrite_mode: "replace",
+            shared: shared.clone(),
+            ..Default::default()
+        };
+        download(req, None, "webp").join().unwrap();
         let progress = shared.lock().unwrap();
         let State::Done(path) = &progress.state else {
             if let State::Failed(error) = &progress.state {
@@ -1385,5 +1333,62 @@ mod tests {
             }
         });
         assert!(convert_image_bytes(b"<html>", "original").is_err());
+    }
+
+    /// B-20: every photo slide of a carousel is kept and no video slide becomes a picture.
+    #[test]
+    fn carousels_keep_exactly_their_photo_slides() {
+        crate::check::cases(1000, |r| {
+            let slides: Vec<Value> = (0..1 + r.below(10))
+                .map(|i| {
+                    let photo = r.coin();
+                    let mut slide = serde_json::json!({"media_type": if photo { 1 } else { 2 }});
+                    if photo || r.coin() {
+                        slide["image_versions2"] = serde_json::json!({"candidates": [{"url": format!("https://cdn.test/{i}.jpg"), "width": 10, "height": 10}]});
+                    }
+                    if !photo {
+                        slide["video_versions"] = serde_json::json!([{"url": format!("https://cdn.test/{i}.mp4")}]);
+                    }
+                    slide
+                })
+                .collect();
+            let photos = slides.iter().filter(|s| s["media_type"] == 1).count();
+            let body = serde_json::json!({"items": [{"media_type": 8, "carousel_media": slides}]}).to_string();
+            match parse_instagram_api_json(&body) {
+                Ok(found) => {
+                    assert_eq!(found.items.len(), photos);
+                    assert!(found.items.iter().all(|item| item.url.ends_with(".jpg")));
+                }
+                Err(_) => assert_eq!(photos, 0),
+            }
+        });
+    }
+
+    /// B-21: shortcodes decode without overflow, and back again.
+    #[test]
+    fn shortcodes_round_trip_or_are_refused() {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let encode = |mut id: u128| {
+            let mut out = Vec::new();
+            while id > 0 {
+                out.push(ALPHABET[(id % 64) as usize]);
+                id /= 64;
+            }
+            out.reverse();
+            String::from_utf8(out).unwrap()
+        };
+        crate::check::cases(5000, |r| {
+            let mut code: String = (0..r.below(31)).map(|_| *r.pick(ALPHABET) as char).collect();
+            if r.below(4) == 0 {
+                code.push_str(&r.string(5));
+            }
+            match shortcode_to_media_id(&code) {
+                Some(id) => assert_eq!(encode(id), code.trim_start_matches('A'), "{code}"),
+                None => assert!(
+                    code.is_empty() || code.bytes().any(|b| !ALPHABET.contains(&b)) || code.trim_start_matches('A').len() >= 22,
+                    "{code}"
+                ),
+            }
+        });
     }
 }

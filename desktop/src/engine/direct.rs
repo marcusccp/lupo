@@ -15,10 +15,10 @@ use reqwest::{
 use serde::Serialize;
 
 use super::{
-    CancelFlag, RequestAuth, Result, Transfer, checked_response, http_client_no_redirect, parallel,
-    publish, resume_cache, safe_filename, send_with_auth, start_job, web_url, with_extension,
+    CancelFlag, EngineRequest, RequestAuth, Result, Transfer, checked_response,
+    http_client_no_redirect, parallel, publish, resume_cache, safe_filename, send_with_auth,
+    start_job, web_url, with_extension,
 };
-use crate::download::Shared;
 
 const PART_SIZE: u64 = 10 * 1024 * 1024;
 const PROBE_TIMEOUT: u64 = 30;
@@ -235,52 +235,8 @@ pub fn looks_like_html(prefix: &[u8]) -> bool {
     .any(|tag| start.starts_with(tag))
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub fn download(
-    url: String,
-    dir: PathBuf,
-    temp: PathBuf,
-    preferred_name: Option<String>,
-    speed_limit: Option<u64>,
-    fragments: usize,
-    ip_version: &'static str,
-    dedup: bool,
-    overwrite_mode: &'static str,
-    shared: Shared,
-    cancel: CancelFlag,
-) -> thread::JoinHandle<()> {
-    download_with_auth(
-        url,
-        dir,
-        temp,
-        preferred_name,
-        speed_limit,
-        fragments,
-        ip_version,
-        dedup,
-        overwrite_mode,
-        RequestAuth::default(),
-        shared,
-        cancel,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn download_with_auth(
-    url: String,
-    dir: PathBuf,
-    temp: PathBuf,
-    preferred_name: Option<String>,
-    speed_limit: Option<u64>,
-    fragments: usize,
-    ip_version: &'static str,
-    dedup: bool,
-    overwrite_mode: &'static str,
-    auth: RequestAuth,
-    shared: Shared,
-    cancel: CancelFlag,
-) -> thread::JoinHandle<()> {
+pub fn download(req: EngineRequest) -> thread::JoinHandle<()> {
+    let EngineRequest { url, title_hint: preferred_name, dir, temp, speed_limit, fragments, ip_version, dedup, overwrite_mode, auth, shared, cancel } = req;
     start_job(shared, cancel, temp, move |shared, cancel, temp| {
         let client = http_client_no_redirect(PROBE_TIMEOUT, ip_version)?;
         let info = describe(&client, &url, &auth)?;
@@ -570,6 +526,7 @@ fn assemble(cache: &Path, file: &Path, count: usize, cancel: &CancelFlag) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::Shared;
 
     #[test]
     fn probes_redirects_and_resumes_only_missing_ranges() {
@@ -635,21 +592,17 @@ mod tests {
         fs::write(part(&cache, 1), [0]).unwrap();
         let dest = test.0.join("download");
         let shared = Shared::default();
-        download(
+        let req = EngineRequest {
             url,
-            dest.clone(),
-            temp.clone(),
-            None,
-            None,
-            4,
-            "ipv4",
-            false,
-            "replace",
-            shared.clone(),
-            CancelFlag::default(),
-        )
-        .join()
-        .unwrap();
+            dir: dest.clone(),
+            temp: temp.clone(),
+            fragments: 4,
+            ip_version: "ipv4",
+            overwrite_mode: "replace",
+            shared: shared.clone(),
+            ..Default::default()
+        };
+        download(req).join().unwrap();
         let job = shared.lock().unwrap();
         match &job.state {
             crate::download::State::Done(path) => assert_eq!(path, &dest.join("clip one.mp4")),
@@ -710,22 +663,18 @@ mod tests {
         assert_eq!(info.total_bytes, Some(total));
         let out = test.0.join("output");
         let shared = Shared::default();
-        download_with_auth(
+        let req = EngineRequest {
             url,
-            out.clone(),
-            test.0.join("job"),
-            None,
-            None,
-            2,
-            "ipv4",
-            false,
-            "replace",
+            dir: out.clone(),
+            temp: test.0.join("job"),
+            fragments: 2,
+            ip_version: "ipv4",
+            overwrite_mode: "replace",
             auth,
-            shared.clone(),
-            CancelFlag::default(),
-        )
-        .join()
-        .unwrap();
+            shared: shared.clone(),
+            ..Default::default()
+        };
+        download(req).join().unwrap();
         assert!(matches!(
             shared.lock().unwrap().state,
             crate::download::State::Done(_)

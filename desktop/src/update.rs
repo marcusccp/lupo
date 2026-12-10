@@ -6,8 +6,7 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::Stdio,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crate::{
@@ -133,7 +132,7 @@ fn parts(version: &str) -> Option<[u32; 3]> {
 }
 
 /// Only ever forwards: an older or unreadable version is never installed.
-fn newer(latest: &str, current: &str) -> bool {
+pub(crate) fn newer(latest: &str, current: &str) -> bool {
     matches!((parts(latest), parts(current)), (Some(a), Some(b)) if a > b)
 }
 
@@ -186,19 +185,11 @@ fn install(url: &str, target: Target, version: &str, r: &Report) -> Result<Targe
     result.map(|()| target)
 }
 
-/// `program --version`, giving up after 30 s so a broken download can't hang the start.
+/// `program --version`, giving up after 30 s so a broken download can't hang the start. Its
+/// output is read while it runs: a program printing more than a pipe holds can't stall it.
 fn reported_version(program: &Path) -> Option<String> {
-    let mut child = tools::command(program).arg("--version").stdout(Stdio::piped()).spawn().ok()?;
-    let started = Instant::now();
-    while child.try_wait().ok()?.is_none() {
-        if started.elapsed() > Duration::from_secs(30) {
-            let _ = child.kill();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let out = child.wait_with_output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let ran = crate::engine::run_capped(tools::command(program).arg("--version"), Duration::from_secs(30), 1 << 20, None).ok()?;
+    ran.status.success().then(|| String::from_utf8_lossy(&ran.stdout).trim().to_string())
 }
 
 /// Puts `new` where the target is. On failure the old version is still in place.
@@ -307,5 +298,19 @@ mod tests {
             assert!(!home.join(".lupo-update").exists());
         }
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// I-32: a program that floods its output while printing a version still answers quickly.
+    #[cfg(unix)]
+    #[test]
+    fn version_probe_survives_floods() {
+        use std::os::unix::fs::PermissionsExt;
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/lupo-flood-{}", std::process::id()));
+        fs::write(&script, "#!/bin/sh\nhead -c 300000 /dev/zero | tr '\\0' x >&2\necho 1.2.3\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(reported_version(&script).as_deref(), Some("1.2.3"));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        fs::remove_file(script).unwrap();
     }
 }

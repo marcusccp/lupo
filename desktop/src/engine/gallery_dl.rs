@@ -2,17 +2,14 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    io::{self, Read},
-    process::{Command, ExitStatus, Stdio},
-    sync::{LazyLock, mpsc},
-    thread,
-    time::{Duration, Instant},
+    io,
+    time::Duration,
 };
 
 use reqwest::header::HeaderValue;
 use serde_json::Value;
 
-use super::{RequestAuth, image, web_url};
+use super::{RequestAuth, image, run_capped, web_url};
 
 const NO_PHOTOS: &str = "no photos found";
 const TIMED_OUT: &str = "image lookup timed out";
@@ -165,15 +162,10 @@ fn collect_headers(headers: &mut HashMap<String, String>, meta: &Value) {
     }
 }
 
+/// The first line of the extractor's message, without the names of the programs underneath.
 fn clean_error(raw: &str) -> String {
-    static PROGRAM: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new("(?i)gallery-dl").unwrap());
-    let line = raw
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or(NO_PHOTOS);
-    PROGRAM.replace_all(line, "the downloader").into_owned()
+    let line = raw.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or(NO_PHOTOS);
+    crate::download::clean_error(line).unwrap_or_else(|| FAILED.into())
 }
 
 pub fn extract(
@@ -185,7 +177,10 @@ pub fn extract(
     let mut cmd = crate::tools::gallery_dl().ok_or(NO_PHOTOS)?;
     cmd.args(args(url, cookies_from, limit))
         .env("PYTHONIOENCODING", "utf-8");
-    let (status, stdout, stderr) = output(&mut cmd, Duration::from_secs(30))?;
+    let ran = run_capped(&mut cmd, Duration::from_secs(30), 16 << 20, None).map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut { TIMED_OUT } else { FAILED }.to_string()
+    })?;
+    let (status, stdout, stderr) = (ran.status, ran.stdout, ran.stderr);
     if !status.success() && stdout.is_empty() {
         return Err(clean_error(&String::from_utf8_lossy(&stderr)));
     }
@@ -216,58 +211,6 @@ fn image_auth(
             .or_insert_with(|| "https://www.pixiv.net/".into());
     }
     RequestAuth::for_domains(hosts, headers, Vec::new()).only_listed_hosts()
-}
-
-fn output(cmd: &mut Command, timeout: Duration) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| FAILED.to_string())?;
-    let deadline = Instant::now() + timeout;
-    let stdout = drain(child.stdout.take().unwrap(), 16 * 1024 * 1024);
-    let stderr = drain(child.stderr.take().unwrap(), 128 * 1024);
-
-    let status = loop {
-        let error = match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(25));
-                continue;
-            }
-            Ok(None) => TIMED_OUT,
-            Err(_) => FAILED,
-        };
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error.into());
-    };
-    let receive = |pipe: mpsc::Receiver<io::Result<Vec<u8>>>| {
-        pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => TIMED_OUT.to_string(),
-                mpsc::RecvTimeoutError::Disconnected => FAILED.to_string(),
-            })?
-            .map_err(|_| FAILED.to_string())
-    };
-    Ok((status, receive(stdout)?, receive(stderr)?))
-}
-
-fn drain(pipe: impl Read + Send + 'static, limit: u64) -> mpsc::Receiver<io::Result<Vec<u8>>> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = pipe.take(limit + 1).read_to_end(&mut bytes).and_then(|n| {
-            if n as u64 > limit {
-                Err(io::Error::other("extractor output too large"))
-            } else {
-                Ok(bytes)
-            }
-        });
-        let _ = tx.send(result);
-    });
-    rx
 }
 
 #[cfg(test)]
@@ -400,9 +343,14 @@ mod tests {
                 .unwrap_err(),
             "Login required."
         );
+        // A message naming the program underneath says nothing useful
         assert_eq!(
             parse_dump_json(r#"[-1, {"message":"gallery-dl failed"}]"#).unwrap_err(),
-            "the downloader failed"
+            FAILED
+        );
+        assert_eq!(
+            parse_dump_json(r#"[-1, {"message":"No module named 'gallery_dl'"}]"#).unwrap_err(),
+            FAILED
         );
         for url in [
             "file:///tmp/a.png",
@@ -451,24 +399,5 @@ mod tests {
                 "{raw}"
             );
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn drains_both_process_pipes_and_times_out_a_hung_extractor() {
-        let (status, stdout, stderr) = output(
-            Command::new("sh").args(["-c", "printf 'result'; printf 'diagnostic' >&2"]),
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        assert!(status.success());
-        assert_eq!(stdout, b"result");
-        assert_eq!(stderr, b"diagnostic");
-        let error = output(
-            Command::new("sh").args(["-c", "while :; do :; done"]),
-            Duration::from_millis(50),
-        )
-        .unwrap_err();
-        assert_eq!(error, TIMED_OUT);
     }
 }
